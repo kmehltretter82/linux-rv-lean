@@ -1,0 +1,547 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Inside Linux scheduler monitors</title>
+<style>
+  :root {
+    --ink: #14233b;
+    --muted: #4a5c74;
+    --paper: #f3f6fb;
+    --panel: #fff;
+    --line: #d9e2ef;
+    --teal: #006b60;
+    --teal-bg: #e4f5ef;
+    --blue: #235bbc;
+    --blue-bg: #eaf1ff;
+    --red: #a12d28;
+    --red-bg: #fcece8;
+    --navy: #0e2038;
+    --mono: ui-monospace, "SF Mono", Consolas, monospace;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    color: var(--ink);
+    background: var(--paper);
+    line-height: 1.6;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; }
+  a { color: var(--blue); text-underline-offset: .18em; }
+  a:hover { text-decoration-thickness: 2px; }
+  :focus-visible { outline: 3px solid #397df0; outline-offset: 4px; }
+  .wrap { width: min(1100px, calc(100% - 3rem)); margin-inline: auto; }
+  .masthead { background: var(--navy); color: white; }
+  .masthead a { color: #b7d8ff; }
+  .topline {
+    display: flex; justify-content: space-between; align-items: center; gap: 1rem;
+    padding: 1.15rem 0; border-bottom: 1px solid #ffffff29;
+  }
+  .label { font-size: .77rem; font-weight: 750; letter-spacing: .13em; text-transform: uppercase; }
+  .topline .label { color: #a4e9d5; }
+  .version { color: #d5e2f0; font: .82rem var(--mono); }
+  .hero {
+    display: grid; grid-template-columns: 1.45fr 1fr; gap: clamp(1.5rem, 5vw, 4.5rem);
+    align-items: center; padding: clamp(2.5rem, 7vw, 5rem) 0;
+  }
+  h1, h2, h3, h4, p { margin: 0; }
+  h1 { font-size: clamp(2.55rem, 7vw, 5.05rem); line-height: 1.02; letter-spacing: -.06em; }
+  .hero p { color: #cbd9ec; font-size: 1.08rem; margin-top: 1.25rem; max-width: 48ch; }
+  .pipeline { padding: 1rem 1.2rem; border: 1px solid #ffffff2e; background: #152d49; border-radius: 1rem; }
+  .pipeline ol { padding: 0; margin: 0; list-style: none; }
+  .pipeline li { position: relative; padding: .7rem .1rem .8rem 1.1rem; border-left: 2px solid #578caa; }
+  .pipeline li::before {
+    content: ""; position: absolute; top: 1.08rem; left: -.34rem; width: .55rem; height: .55rem;
+    border-radius: 50%; background: #8ce8cc; box-shadow: 0 0 0 3px #152d49;
+  }
+  .pipeline strong { display: block; color: #f5fbff; }
+  .pipeline small { color: #cbd9ec; display: block; line-height: 1.4; }
+  nav { background: #fafcff; border-bottom: 1px solid var(--line); }
+  nav ul { display: flex; flex-wrap: wrap; gap: .4rem 1.45rem; margin: 0; padding: .82rem 0; list-style: none; }
+  nav a { font-size: .9rem; font-weight: 650; }
+  main { padding-bottom: 4rem; }
+  section { margin-top: clamp(2.7rem, 7vw, 5rem); scroll-margin-top: 1.25rem; }
+  h2 { font-size: clamp(1.85rem, 4vw, 2.8rem); line-height: 1.13; letter-spacing: -.04em; margin: .18rem 0 .85rem; }
+  h3 { font-size: 1.16rem; line-height: 1.28; }
+  p + p, .source-links { margin-top: .75rem; }
+  .intro { max-width: 74ch; color: var(--muted); }
+  .topic { color: var(--teal); }
+  .monitor-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .8rem; margin: 1.4rem 0; }
+  .monitor-grid article, .box, .replay { background: var(--panel); border: 1px solid var(--line); border-radius: .9rem; }
+  .monitor-grid article, .box { padding: 1.05rem 1.2rem; }
+  .validation { margin-top: 1rem; }
+  .monitor-grid p, .box p { color: var(--muted); margin-top: .45rem; }
+  .monitor-grid h3 code { color: var(--teal); }
+  .columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: 1.2rem; }
+  code { font-family: var(--mono); font-size: .87em; overflow-wrap: anywhere; }
+  p code, li code, td code, dd code { color: #224769; }
+  pre {
+    margin: .85rem 0 0; padding: .85rem 1rem; background: var(--navy); color: #edf6ff;
+    overflow-x: auto; border-radius: .5rem; font: .83rem/1.6 var(--mono); tab-size: 2;
+  }
+  pre code { font-size: inherit; overflow-wrap: normal; }
+  .comment { color: #acd7c7; }
+  .caption { font-size: .85rem; }
+  .replay { margin: 1.35rem 0 0; overflow: hidden; }
+  .replay-head { padding: 1rem 1.2rem; background: #edf3fc; border-bottom: 1px solid var(--line); }
+  .replay-head p { margin-top: .35rem; color: var(--muted); font-size: .92rem; }
+  .compare { padding: 1rem 1.2rem 1.2rem; }
+  .compare fieldset {
+    display: flex; flex-wrap: wrap; align-items: center; gap: .5rem;
+    min-width: 0; border: 0; padding: 0; margin: 0 0 .8rem;
+  }
+  .compare legend { padding: 0 0 .35rem; color: var(--muted); font-size: .86rem; font-weight: 650; }
+  .compare label {
+    display: inline-flex; align-items: center; gap: .5rem; padding: .38rem .72rem;
+    border: 1px solid var(--line); border-radius: .45rem; cursor: pointer; font-size: .9rem;
+  }
+  input[type="radio"] { accent-color: var(--blue); margin: 0; }
+  .compare label:has(:checked) { background: var(--blue-bg); border-color: #8cacde; }
+  .trace-key {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .65rem; margin: 1rem 0 0;
+  }
+  .trace-key > div { border: 1px solid var(--line); border-radius: .55rem; padding: .7rem .75rem; min-width: 0; }
+  dt { color: var(--muted); font-size: .82rem; font-weight: 650; }
+  dd { margin: .28rem 0 0; line-height: 1.4; font-size: .94rem; }
+  .status { margin-top: .85rem; border-radius: .45rem; padding: .65rem .8rem; background: var(--blue-bg); }
+  .status[data-tone="accept"] { background: var(--teal-bg); color: var(--teal); }
+  .status[data-tone="error"] { background: var(--red-bg); color: var(--red); }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; margin-top: .95rem; }
+  button {
+    font: inherit; font-size: .88rem; font-weight: 680; cursor: pointer; border: 1px solid #a4b6cf;
+    padding: .48rem .85rem; color: var(--ink); background: white; border-radius: .4rem;
+  }
+  button[data-next] { color: white; background: #194a99; border-color: #194a99; }
+  button:hover:not(:disabled) { filter: brightness(.92); }
+  button:disabled { opacity: .53; cursor: default; }
+  .step-count { color: var(--muted); font-variant-numeric: tabular-nums; font-size: .88rem; margin-left: .35rem; }
+  .trace-list { list-style: none; margin: 1rem 0 0; padding: 0; border-top: 1px solid var(--line); }
+  .trace-list li {
+    display: grid; grid-template-columns: 2rem minmax(0, 1fr) minmax(0, 13rem);
+    align-items: baseline; column-gap: .65rem; padding: .48rem .55rem; border-bottom: 1px solid var(--line);
+    font-size: .86rem; color: var(--muted);
+  }
+  .trace-list li[aria-current="step"] { background: var(--blue-bg); color: var(--ink); font-weight: 700; }
+  .trace-list li[data-result="error"] { color: var(--red); }
+  .trace-list li[data-future] .trace-result { color: var(--muted); }
+  .trace-index { font-family: var(--mono); font-size: .78rem; }
+  .trace-result { overflow-wrap: anywhere; }
+  details { margin-top: 1rem; }
+  summary { cursor: pointer; font-weight: 675; }
+  details p { margin-top: .45rem; color: var(--muted); }
+  .table-scroll { overflow-x: auto; margin: 1rem 0 0; border: 1px solid var(--line); border-radius: .65rem; }
+  table { border-collapse: collapse; width: 100%; background: white; font-size: .92rem; }
+  td, th { padding: .65rem .8rem; text-align: left; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr:last-child td { border-bottom: 0; }
+  th { background: #e9eff8; }
+  .source-links { font-size: .88rem; }
+  .source-links a { margin-right: .65rem; display: inline-block; }
+  footer { border-top: 1px solid var(--line); padding: 1.2rem 0 2rem; color: var(--muted); font-size: .9rem; }
+  ul.sources { padding-left: 1.2rem; }
+  @media (max-width: 720px) {
+    .wrap { width: calc(100% - 2rem); }
+    .hero, .columns { grid-template-columns: 1fr; }
+    .hero { gap: 1.4rem; }
+    .pipeline { max-width: 34rem; }
+    .trace-key { grid-template-columns: 1fr; }
+    .trace-list li { grid-template-columns: 1.4rem minmax(0, 1fr); }
+    .trace-result { grid-column: 2; }
+  }
+  @media (max-width: 420px) {
+    .monitor-grid { grid-template-columns: 1fr; }
+    .topline .label { font-size: .66rem; letter-spacing: .075em; }
+    .version { font-size: .72rem; }
+    .compare, .replay-head { padding-inline: .8rem; }
+  }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+  @media print {
+    :root { background: white; }
+    .masthead { background: white; color: var(--ink); }
+    .hero, .topline { padding-block: .7rem; }
+    .hero p, .topline .label, .version { color: var(--ink); }
+    .pipeline, nav, .compare { display: none; }
+    section { margin-top: 1.5rem; }
+    .box, pre, tr { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<header class="masthead" id="top">
+  <div class="wrap">
+    <div class="topline">
+      <span class="label">Linux runtime verification</span>
+      <span class="version">v7.4-rc2</span>
+    </div>
+    <div class="hero">
+      <div>
+        <h1>Inside Linux<br>scheduler monitors</h1>
+        <p>Follow two legal scheduler paths that can raise a false alarm. Replay the events and see what the proposed repairs change.</p>
+      </div>
+      <aside class="pipeline" aria-label="How a monitor sees the kernel">
+        <ol>
+          <li><strong>Kernel action</strong><small>A task requests sleep, an interrupt arrives, or a CPU switches tasks.</small></li>
+          <li><strong>Tracepoint and probe</strong><small>The probe filters the event and selects the task or CPU slot.</small></li>
+          <li><strong>Monitor transition</strong><small>The current state and event determine the next state or a reaction.</small></li>
+        </ol>
+      </aside>
+    </div>
+  </div>
+</header>
+<nav aria-label="Guide sections">
+  <ul class="wrap">
+    <li><a href="#basics">The monitors</a></li>
+    <li><a href="#sssw">Signal-cancelled sleep</a></li>
+    <li><a href="#nrp">Nested preemption</a></li>
+    <li><a href="#sources">Evidence and sources</a></li>
+  </ul>
+</nav>
+<main class="wrap">
+  <section id="basics" aria-labelledby="basics-title">
+    <h2 id="basics-title">How to read a monitor</h2>
+    <p class="intro">A runtime verification monitor keeps a small state machine and advances it on events. In the four per-task monitors below, the state belongs to the <strong>task</strong>. A wakeup emitted on CPU&nbsp;1 can update a task queued on CPU&nbsp;0. If that task migrates, it takes the same monitor state with it.</p>
+    <div class="monitor-grid">
+      <article>
+        <h3><code>sssw</code> · Sleep and wakeup</h3>
+        <p>Checks how a task enters sleep and becomes runnable again. A switch can count as a suspension, a yield, a preemption, or a block on an RT lock.</p>
+      </article>
+      <article>
+        <h3><code>nrp</code> · Need resched and preemption</h3>
+        <p>Checks that kernel preemption follows an immediate reschedule request. It uses IRQ entry to recognize the nested-preemption exception.</p>
+      </article>
+      <article>
+        <h3><code>snroc</code> · State changes in own context</h3>
+        <p>Uses switch-in and switch-out to track a task’s context. A state-change tracepoint for that task is allowed in <code>own_context</code>.</p>
+      </article>
+      <article>
+        <h3><code>wwnr</code> · Wakeup while not running</h3>
+        <p>A reactor test. A wakeup can legitimately arrive while the target is still running and preparing to sleep. That is a documented false alarm in this sample monitor.</p>
+      </article>
+    </div>
+    <div class="box">
+      <h3>A slot starts only once it has a state it can use</h3>
+      <p>A stopped slot ignores ordinary events. A designated start event initializes the slot and skips that event. Once the slot is active, start events go through the transition table like other events. If the table has no edge, the handler reports a violation and stops that slot.</p>
+    </div>
+    <p class="source-links"><a href="https://docs.kernel.org/trace/rv/monitor_sched.html">Kernel scheduler monitor docs</a> <a href="https://docs.kernel.org/trace/rv/monitor_wwnr.html">Kernel <code>wwnr</code> docs</a></p>
+  </section>
+
+  <section id="sssw" aria-labelledby="sssw-title">
+    <div class="label topic">sssw</div>
+    <h2 id="sssw-title">A signal cancels the sleep</h2>
+    <p class="intro">An inotify reader can gain a pending signal after its signal check and before it asks to sleep. At schedule time, Linux cancels the interruptible sleep. If it picks another task, the switch looks like a yield because the old task’s state was reset to <code>TASK_RUNNING</code>. <code>sssw</code> remembers this case as <code>signal_wakeup</code>.</p>
+    <div class="replay" data-replay="sssw">
+      <div class="replay-head">
+        <h3>Replay task A’s wait</h3>
+        <p>At step 6, ask whether an explicit runnable update should clear the monitor’s expectation of a signal.</p>
+      </div>
+      <div class="compare" hidden>
+        <fieldset>
+          <legend>Transition table</legend>
+          <label><input type="radio" name="sssw-mode" value="tagged" checked> Tagged table</label>
+          <label><input type="radio" name="sssw-mode" value="repair"> With the self-loop</label>
+        </fieldset>
+        <div data-stage aria-live="polite" aria-atomic="true">
+          <dl class="trace-key">
+            <div><dt>Kernel action</dt><dd data-action></dd></div>
+            <div><dt>Event seen by the monitor</dt><dd><code data-event></code></dd></div>
+            <div><dt>Task A’s monitor state</dt><dd><code data-state></code></dd></div>
+          </dl>
+          <p class="status" data-status></p>
+        </div>
+        <div class="controls">
+          <button type="button" data-prev>Previous step</button>
+          <button type="button" data-next>Next step</button>
+          <button type="button" data-reset>Restart replay</button>
+          <span class="step-count" data-count></span>
+        </div>
+        <ol class="trace-list" data-steps aria-label="Signal-cancelled wait trace"></ol>
+      </div>
+      <noscript><div class="box"><p>The monitored sequence is runnable update → sleepable update → yield → switch-in → runnable update → signal delivery. The tagged table rejects the second runnable update. The self-loop keeps <code>signal_wakeup</code> until signal delivery.</p></div></noscript>
+    </div>
+    <div class="columns">
+      <article class="box">
+        <h3>Where the extra event comes from</h3>
+        <p>Even after the scheduler cancels the sleep, the wait helper runs its usual cleanup. The explicit store emits <code>sched_set_state_tp</code>, which <code>sssw</code> translates into <code>sched_set_state_runnable</code>.</p>
+<pre><code><span class="comment">/* Simplified wait_woken() path */</span>
+set_current_state(TASK_INTERRUPTIBLE);
+if (should_wait)
+    schedule_timeout(timeout);
+__set_current_state(TASK_RUNNING);</code></pre>
+        <p class="source-links"><a href="https://github.com/torvalds/linux/blob/v7.4-rc2/kernel/sched/wait.c#L420-L431">Wait helper</a> <a href="https://github.com/torvalds/linux/blob/v7.4-rc2/kernel/sched/core.c#L6800-L6813">Scheduler’s signal check</a></p>
+      </article>
+      <article class="box">
+        <h3>The proposed one-edge repair</h3>
+        <p>Add a self-loop for the runnable update. In this trace, <code>signal_deliver</code> can still move the state to <code>runnable</code> later.</p>
+<pre><code><span class="comment">-- Candidate transition in Lean</span>
+match state, event with
+| .signal_wakeup, .sched_set_state_runnable =&gt;
+    some .signal_wakeup
+| _, _ =&gt; Sssw.step state event</code></pre>
+        <p class="caption">Append <code>\nsched_set_state_runnable</code> to the label on the existing DOT self-loop, then regenerate the header. At this tag, a second edge declaration between the same states replaces the original labels and drops four valid transitions.</p>
+<pre><code>"signal_wakeup" -&gt; "signal_wakeup" [ label = "sched_switch_in\nsched_switch_preempt\nsched_switch_yield\nsched_wakeup\nsched_set_state_runnable" ];</code></pre>
+        <p class="caption">A runnable update on a stopped slot still starts in <code>runnable</code>. Lean checks that even if the task’s true monitor state would be <code>signal_wakeup</code>, the start still accepts every continuation allowed from that true state.</p>
+      </article>
+    </div>
+    <div class="box validation">
+      <h3>How the repair was checked</h3>
+      <p>Lean replays the whole wait with the new table and records zero reactions. It also proves that every previously accepted trace from an active state still reaches the same final state. Only one table cell changes. Once the slot is in <code>signal_wakeup</code>, the added event leaves it there and has no effect on how any later sequence is judged.</p>
+      <p>The tagged DOT-to-C generator reproduces the original header byte for byte. With the grouped label, it changes one cell. A standalone C test confirms that the regenerated table accepts the wait and still rejects suspension without a sleep request and switch-in without a wakeup.</p>
+      <p>There is a startup tradeoff. A runnable update still initializes a cold slot in <code>runnable</code>, even if an already active slot would stay in <code>signal_wakeup</code>. The cold slot can allow an abstract RT-lock blocking suffix that the active slot rejects. It already allowed that suffix in the tagged table. The repair adds a legitimate path to this ambiguity, and the witness is a model check. Live kernel validation is still open.</p>
+    </div>
+    <details>
+      <summary>Why can the task be runnable and still be in <code>signal_wakeup</code>?</summary>
+      <p><code>TASK_RUNNING</code> is the kernel’s task state. <code>signal_wakeup</code> is the monitor’s memory of how the wait ended. The runnable update and the later signal delivery tell the monitor different things.</p>
+    </details>
+  </section>
+
+  <section id="nrp" aria-labelledby="nrp-title">
+    <div class="label topic">nrp</div>
+    <h2 id="nrp-title">One request, two preemption entries</h2>
+    <p class="intro">Task A has an immediate reschedule request and starts down the usual kernel preemption path. Before its scheduler call, an IRQ arrives. The IRQ exit calls the scheduler first, consuming the request and switching A out. When A runs again, its original preemption call continues with the request already cleared.</p>
+    <div class="replay" data-replay="nrp">
+      <div class="replay-head">
+        <h3>Replay the nested preemption</h3>
+        <p>Task A’s slot is already active. At step 3, compare what the same monitor can infer with and without an IRQ-entry observation.</p>
+      </div>
+      <div class="compare" hidden>
+        <fieldset>
+          <legend>IRQ-entry visibility</legend>
+          <label><input type="radio" name="nrp-mode" value="tagged" checked> Spurious APIC entry unseen</label>
+          <label><input type="radio" name="nrp-mode" value="repair"> IRQ entry observed</label>
+        </fieldset>
+        <div data-stage aria-live="polite" aria-atomic="true">
+          <dl class="trace-key">
+            <div><dt>Kernel action</dt><dd data-action></dd></div>
+            <div><dt>Event seen by the monitor</dt><dd><code data-event></code></dd></div>
+            <div><dt>Task A’s monitor state</dt><dd><code data-state></code></dd></div>
+          </dl>
+          <p class="status" data-status></p>
+        </div>
+        <div class="controls">
+          <button type="button" data-prev>Previous step</button>
+          <button type="button" data-next>Next step</button>
+          <button type="button" data-reset>Restart replay</button>
+          <span class="step-count" data-count></span>
+        </div>
+        <ol class="trace-list" data-steps aria-label="Nested preemption trace"></ol>
+      </div>
+      <noscript><div class="box"><p>After a request, an observed IRQ entry moves <code>nrp</code> to <code>preempt_irq</code>, from which it accepts both preemption entries. An unobserved IRQ leaves it in <code>rescheduling</code>. The first entry moves it to <code>any_thread_running</code>, where the second is rejected.</p></div></noscript>
+    </div>
+    <div class="columns">
+      <article class="box">
+        <h3>The table already handles the observed IRQ</h3>
+        <p>On a covered path such as the local timer, <code>irq_entry</code> signals the exceptional case. These are the three transitions used after the request puts A in <code>rescheduling</code>.</p>
+<pre><code>rescheduling   + irq_entry
+  → preempt_irq
+preempt_irq    + schedule_entry_preempt
+  → nested_preempt
+nested_preempt + schedule_entry_preempt
+  → any_thread_running</code></pre>
+        <p class="source-links"><a href="../../Definitions/Def_UpstreamRV_v7_4.lean">Generated Lean tables</a></p>
+      </article>
+      <article class="box">
+        <h3>The proposed fix is in the probes</h3>
+        <p>The tagged x86 hooks cover the local timer and selected other vectors. A vector such as the spurious APIC interrupt has its own entry tracepoint, which <code>nrp</code> leaves unsubscribed. The replay’s observed case checks what happens when the table receives the missing event. A kernel repair should deliver one correctly attributed IRQ entry for affected paths and check for duplicate delivery.</p>
+<pre><code><span class="comment">/* Narrow example inside the x86 attach path */</span>
+rv_attach_trace_probe("nrp", spurious_apic_entry,
+                      handle_vector_irq_entry);
+
+<span class="comment">/* In the corresponding detach path */</span>
+rv_detach_trace_probe("nrp", spurious_apic_entry,
+                      handle_vector_irq_entry);</code></pre>
+        <p class="caption"><code>sts</code> has the same subscription gap. Its per-CPU table uses <code>irq_entry</code> to tell a hardware IRQ’s mask/unmask pair from the scheduler’s own IRQ masking.</p>
+      </article>
+    </div>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="IRQ hook coverage">
+      <table>
+        <thead><tr><th scope="col">Entry source</th><th scope="col">Hook registered by tagged <code>nrp</code> and <code>sts</code></th></tr></thead>
+        <tbody>
+          <tr><td>Generic interrupt action</td><td><code>irq_handler_entry</code></td></tr>
+          <tr><td>x86 local timer</td><td><code>local_timer_entry</code> with <code>CONFIG_X86_LOCAL_APIC</code></td></tr>
+          <tr><td>x86 IRQ work</td><td><code>irq_work_entry</code> with local APIC and <code>CONFIG_IRQ_WORK</code></td></tr>
+          <tr><td>x86 reschedule and call-function IPIs</td><td>Entry hooks with local APIC and <code>CONFIG_SMP</code></td></tr>
+          <tr><td>x86 spurious APIC</td><td><code>spurious_apic_entry</code> is unsubscribed</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="source-links"><a href="https://docs.kernel.org/trace/rv/monitor_sched.html#monitor-nrp">Kernel explanation of nested preemption</a> <a href="https://github.com/torvalds/linux/blob/v7.4-rc2/kernel/trace/rv/monitors/nrp/nrp.c#L21-L39">Tagged <code>nrp</code> hooks</a></p>
+    <details>
+      <summary>Would moving A to another CPU explain the alarm?</summary>
+      <p>The slot follows A. The missing event changes the slot before migration. The resumed preemption on CPU&nbsp;1 reads that same slot, so it sees either <code>nested_preempt</code> or <code>any_thread_running</code>, depending on what the monitor observed on CPU&nbsp;0.</p>
+    </details>
+  </section>
+
+  <section id="sources" aria-labelledby="sources-title">
+    <h2 id="sources-title">What the evidence establishes</h2>
+    <p class="intro">Lean checks the task-indexed replays against the tagged transition tables. Source inspection ties the actions and probe coverage to Linux <code>v7.4-rc2</code>. Both reports are candidates for live kernel validation. The self-loop is a Lean repair, and the IRQ-entry repair is checked at the level of delivered events.</p>
+    <ul class="sources">
+      <li><a href="../../LinuxRV/UpstreamTaskAudit.lean"><code>UpstreamTaskAudit.lean</code></a> contains the task model, witnesses, and repair proofs.</li>
+      <li><a href="RESULTS.md">Audit report</a> records the kernel source locations and model assumptions.</li>
+      <li><a href="../../Definitions/Def_UpstreamRV_v7_4.lean">Generated tables</a> record the automata used in the audit.</li>
+    </ul>
+  </section>
+</main>
+<footer><div class="wrap"><a href="#top">Back to top</a></div></footer>
+<script>
+  "use strict";
+
+  // Only the transitions exercised by these examples are listed here.
+  const traces = {
+    sssw: {
+      initial: "stopped",
+      startState: "runnable",
+      opening: "Task A is current on CPU 0. Its sssw slot has yet to synchronize.",
+      steps: [
+        { action: "A explicitly sets TASK_RUNNING", event: "sched_set_state_runnable", start: true,
+          note: "A start event initializes the slot in runnable." },
+        { action: "A signal becomes pending", note: "Pending and delivered are separate. sssw observes delivery later." },
+        { action: "A asks to wait interruptibly", event: "sched_set_state_sleepable",
+          note: "A has requested sleep and is still executing on CPU 0." },
+        { action: "The scheduler cancels sleep and switches A out", event: "sched_switch_yield",
+          note: "A remains runnable in the kernel. The monitor records why the sleep was cancelled." },
+        { action: "CPU 0 switches A back in", event: "sched_switch_in",
+          note: "The outstanding signal expectation stays with A." },
+        { action: "wait_woken() explicitly sets TASK_RUNNING", event: "sched_set_state_runnable", start: true,
+          note: "The self-loop accepts the explicit update and preserves signal_wakeup.",
+          errorNote: "False-positive candidate. The tagged table has no runnable-update edge from signal_wakeup." },
+        { action: "The signal is delivered to A", event: "signal_deliver",
+          note: "The active monitor clears the expectation on signal delivery." },
+        { action: "A later explicitly sets TASK_RUNNING", event: "sched_set_state_runnable", start: true,
+          note: "A runnable update can synchronize a stopped slot again." }
+      ],
+      rules: {
+        runnable: { sched_set_state_sleepable: "sleepable", sched_set_state_runnable: "runnable" },
+        sleepable: { sched_switch_yield: "signal_wakeup" },
+        signal_wakeup: { sched_switch_in: "signal_wakeup", signal_deliver: "runnable" }
+      },
+      repair: { state: "signal_wakeup", event: "sched_set_state_runnable", next: "signal_wakeup" }
+    },
+    nrp: {
+      initial: "any_thread_running",
+      startState: "preempt_irq",
+      opening: "Task A is current on CPU 0. Its nrp slot is active after warm-up.",
+      steps: [
+        { action: "CPU 1 requests an immediate reschedule of A", event: "sched_need_resched", start: true,
+          note: "nrp updates the target task’s slot, even though CPU 1 emits the event." },
+        { action: "A begins the ordinary kernel preemption path",
+          note: "A has yet to reach the scheduler-entry tracepoint." },
+        { action: "An IRQ interrupts the preemption path", eventWithRepair: "irq_entry",
+          note: "An observed entry moves nrp to preempt_irq. The tagged spurious APIC path delivers no entry to nrp." },
+        { action: "IRQ exit schedules and switches A out", event: "schedule_entry_preempt",
+          note: "The kernel consumes the request. An observed IRQ lets the monitor retain the nested-preemption context." },
+        { action: "A migrates while off CPU", note: "Migration changes A’s CPU and keeps its existing task slot." },
+        { action: "A switches in on CPU 1", note: "The switch-in is not an nrp event for A." },
+        { action: "A reaches its original scheduler call", event: "schedule_entry_preempt",
+          note: "From nested_preempt, the table accepts the resumed preemption.",
+          errorNote: "False-positive candidate. The first call consumed the request, and the table missed the interrupt that explains the second call." },
+        { action: "CPU 0 sends a later request to A", event: "sched_need_resched", start: true,
+          note: "A new immediate request can restart a stopped slot on the migrated task." }
+      ],
+      rules: {
+        any_thread_running: { sched_need_resched: "rescheduling" },
+        rescheduling: { irq_entry: "preempt_irq", schedule_entry_preempt: "any_thread_running" },
+        preempt_irq: { schedule_entry_preempt: "nested_preempt" },
+        nested_preempt: { schedule_entry_preempt: "any_thread_running" }
+      }
+    }
+  };
+
+  function evaluate(trace, repaired) {
+    let state = trace.initial;
+    let reactions = 0;
+    return trace.steps.map(step => {
+      const event = step.event || (repaired ? step.eventWithRepair : undefined);
+      let outcome = "ignored";
+      let note = step.note;
+      if (event && state === "stopped") {
+        if (step.start) {
+          state = trace.startState;
+          outcome = "start";
+          note = "The start event initializes the stopped slot and is skipped.";
+        } else {
+          note = "The slot is stopped. It ignores this ordinary event while waiting for a start event.";
+        }
+      } else if (event) {
+        const edge = trace.repair;
+        const next = repaired && edge && state === edge.state && event === edge.event
+          ? edge.next : trace.rules[state]?.[event];
+        if (next) {
+          state = next;
+          outcome = "accept";
+        } else {
+          state = "stopped";
+          reactions += 1;
+          outcome = "error";
+          note = step.errorNote + " The reaction stops A’s slot.";
+        }
+      }
+      return { ...step, event, state, outcome, note, reactions };
+    });
+  }
+
+  const outcomeLabels = {
+    ignored: "No transition", start: "Slot started", accept: "Accepted", error: "Reaction"
+  };
+
+  function attachReplay(panel) {
+    const trace = traces[panel.dataset.replay];
+    const get = selector => panel.querySelector(selector);
+    const radios = [...panel.querySelectorAll('input[type="radio"]')];
+    const next = get("[data-next]");
+    const prev = get("[data-prev]");
+    const list = get("[data-steps]");
+    let position = 0;
+    const rows = trace.steps.map((step, index) => {
+      const row = document.createElement("li");
+      const number = document.createElement("span");
+      const action = document.createElement("span");
+      const result = document.createElement("span");
+      number.className = "trace-index";
+      number.textContent = String(index + 1).padStart(2, "0");
+      action.textContent = step.action;
+      result.className = "trace-result";
+      row.append(number, action, result);
+      list.append(row);
+      return { row, result };
+    });
+
+    function render() {
+      const results = evaluate(trace, radios[1].checked);
+      const current = results[position - 1];
+      get("[data-action]").textContent = current?.action ?? "Before the trace";
+      get("[data-event]").textContent = current?.event ?? "—";
+      get("[data-state]").textContent = current?.state ?? trace.initial;
+      const status = get("[data-status]");
+      const tally = current?.reactions ?? 0;
+      status.dataset.tone = current?.outcome ?? "ignored";
+      status.textContent = current
+        ? outcomeLabels[current.outcome] + ". " + current.note + " Reactions so far: " + tally + "."
+        : trace.opening;
+      get("[data-count]").textContent = "Step " + position + " of " + results.length;
+      prev.disabled = position === 0;
+      next.disabled = position === results.length;
+
+      rows.forEach(({ row, result }, index) => {
+        const revealed = index < position;
+        row.toggleAttribute("data-future", !revealed);
+        if (index === position - 1) row.setAttribute("aria-current", "step");
+        else row.removeAttribute("aria-current");
+        row.dataset.result = revealed ? results[index].outcome : "";
+        result.textContent = revealed
+          ? outcomeLabels[results[index].outcome] + " · " + results[index].state
+          : "—";
+      });
+    }
+
+    next.addEventListener("click", () => { position = Math.min(position + 1, trace.steps.length); render(); });
+    prev.addEventListener("click", () => { position = Math.max(position - 1, 0); render(); });
+    get("[data-reset]").addEventListener("click", () => { position = 0; render(); });
+    radios.forEach(radio => radio.addEventListener("change", render));
+    render();
+    get(".compare").hidden = false;
+  }
+
+  document.querySelectorAll("[data-replay]").forEach(attachReplay);
+</script>
+</body>
+</html>

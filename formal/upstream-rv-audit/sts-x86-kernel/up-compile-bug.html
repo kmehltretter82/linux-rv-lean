@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linux RV x86 UP Build Bug: IS_ENABLED() vs #ifdef in sts.c &amp; nrp.c</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --surface: #1e293b;
+    --surface-2: #0b1220;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --green: #4ade80;
+    --red: #f87171;
+    --amber: #fbbf24;
+    --purple: #c084fc;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 2rem 1.25rem 4rem;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.65;
+  }
+  .container {
+    max-width: 980px;
+    margin: 0 auto;
+  }
+  header {
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 1.5rem;
+    margin-bottom: 2rem;
+  }
+  .eyebrow {
+    font-size: 0.8rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--accent);
+    font-weight: 600;
+  }
+  h1 {
+    margin: 0.4rem 0 0.75rem;
+    font-size: 2rem;
+    line-height: 1.2;
+  }
+  .subtitle {
+    color: var(--muted);
+    margin: 0;
+    font-size: 1.05rem;
+  }
+  h2 {
+    margin-top: 2.5rem;
+    margin-bottom: 0.75rem;
+    font-size: 1.35rem;
+    border-left: 4px solid var(--accent);
+    padding-left: 0.75rem;
+  }
+  h3 {
+    margin-top: 1.5rem;
+    font-size: 1.05rem;
+    color: #f8fafc;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 1.25rem 1.4rem;
+    margin: 1rem 0;
+  }
+  .callout {
+    border-left: 4px solid var(--amber);
+    background: rgba(251, 191, 36, 0.08);
+    padding: 1rem 1.25rem;
+    border-radius: 0 8px 8px 0;
+    margin: 1.25rem 0;
+  }
+  .callout.danger {
+    border-left-color: var(--red);
+    background: rgba(248, 113, 113, 0.08);
+  }
+  .callout.success {
+    border-left-color: var(--green);
+    background: rgba(74, 222, 128, 0.08);
+  }
+  pre {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 1rem 1.1rem;
+    overflow-x: auto;
+    font-size: 0.88rem;
+    line-height: 1.5;
+    margin: 0.75rem 0;
+  }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.88em;
+  }
+  p code, li code, td code {
+    background: rgba(148, 163, 184, 0.14);
+    padding: 0.12rem 0.35rem;
+    border-radius: 4px;
+    color: #f1f5f9;
+  }
+  .pipeline {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 0.9rem;
+    margin: 1.25rem 0;
+  }
+  .stage {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 1rem;
+    position: relative;
+  }
+  .stage.fail {
+    border-color: var(--red);
+    background: rgba(248, 113, 113, 0.09);
+  }
+  .stage.ok {
+    border-color: var(--green);
+    background: rgba(74, 222, 128, 0.08);
+  }
+  .stage-num {
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    font-weight: 700;
+  }
+  .stage h4 {
+    margin: 0.25rem 0 0.45rem;
+    font-size: 1rem;
+  }
+  .stage p {
+    margin: 0;
+    font-size: 0.9rem;
+    color: #cbd5e1;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 1rem 0;
+    font-size: 0.92rem;
+  }
+  th, td {
+    border: 1px solid var(--border);
+    padding: 0.65rem 0.8rem;
+    text-align: left;
+    vertical-align: top;
+  }
+  th {
+    background: var(--surface-2);
+    color: #f8fafc;
+  }
+  .badge {
+    display: inline-block;
+    padding: 0.15rem 0.5rem;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 600;
+  }
+  .badge.red { background: rgba(248, 113, 113, 0.2); color: var(--red); }
+  .badge.green { background: rgba(74, 222, 128, 0.2); color: var(--green); }
+  .badge.amber { background: rgba(251, 191, 36, 0.2); color: var(--amber); }
+  .tabs {
+    display: flex;
+    gap: 0.5rem;
+    margin-bottom: 0.75rem;
+    flex-wrap: wrap;
+  }
+  .tab-btn {
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border);
+    padding: 0.5rem 0.95rem;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 0.9rem;
+    font-weight: 600;
+  }
+  .tab-btn.active {
+    background: var(--accent);
+    color: #0f172a;
+    border-color: var(--accent);
+  }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+  .hl-red { color: var(--red); }
+  .hl-green { color: var(--green); }
+  .hl-amber { color: var(--amber); }
+  .hl-purple { color: var(--purple); }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 1rem;
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div class="eyebrow">Linux Kernel v7.4-rc2 · Runtime Verification (RV) · x86 Build Analysis</div>
+    <h1>Why <code>if (IS_ENABLED(CONFIG_SMP))</code> Breaks x86 UP Builds in <code>sts.c</code> and <code>nrp.c</code></h1>
+    <p class="subtitle">
+      A walkthrough of C preprocessing vs. type-checking, Linux tracepoint macro expansion, and why
+      <code>IS_ENABLED()</code> cannot guard calls to <code>#ifdef</code>-hidden tracepoint functions.
+    </p>
+  </header>
+
+  <section>
+    <h2>1. The Short Version</h2>
+    <div class="callout danger">
+      <strong>The bug:</strong> On x86 uniprocessor (<code>CONFIG_SMP=n</code>) with Local APIC enabled
+      (<code>CONFIG_X86_UP_APIC=y</code> &rarr; <code>CONFIG_X86_LOCAL_APIC=y</code>) and RV scheduler monitors enabled
+      (<code>CONFIG_RV_MON_STS=y</code> or <code>CONFIG_RV_MON_NRP=y</code>), compiling upstream
+      <code>kernel/trace/rv/monitors/sts/sts.c</code> and <code>nrp.c</code> fails with
+      <code>-Werror=implicit-function-declaration</code>.
+    </div>
+    <p>
+      In Linux kernel style, <code>if (IS_ENABLED(CONFIG_FOO))</code> is usually preferred over <code>#ifdef CONFIG_FOO</code>
+      because it keeps both branches compile-tested and avoids dead-code bitrot. <strong>However</strong>, that rule only works
+      when the functions called inside the <code>if</code> block are still <em>declared</em> (e.g., as empty <code>static inline</code>
+      stubs) when <code>CONFIG_FOO=n</code>.
+    </p>
+    <p>
+      In <code>arch/x86/include/asm/trace/irq_vectors.h</code>, the SMP and <code>IRQ_WORK</code> tracepoint declarations are
+      wrapped in <code>#ifdef CONFIG_SMP</code> and <code>#ifdef CONFIG_IRQ_WORK</code> — with <strong>no</strong> stubs when disabled.
+      When <code>sts.c</code> and <code>nrp.c</code> guard their probe registration with <code>if (IS_ENABLED(...))</code>,
+      the compiler still has to parse and type-check calls to undeclared functions before dead-code elimination can run.
+    </p>
+  </section>
+
+  <section>
+    <h2>2. The Three Files Involved</h2>
+
+    <h3>A. The header: <code>arch/x86/include/asm/trace/irq_vectors.h</code></h3>
+    <p>
+      The header explicitly wraps several <code>DEFINE_IRQ_VECTOR_EVENT(...)</code> declarations in preprocessor
+      <code>#ifdef</code> blocks (lines 58–123):
+    </p>
+<pre><code><span class="hl-purple">#ifdef CONFIG_IRQ_WORK</span>
+DEFINE_IRQ_VECTOR_EVENT(irq_work);
+<span class="hl-purple">#endif</span>
+
+/*
+ * The ifdef is required because that tracepoint macro hell emits tracepoint
+ * code in files which include this header even if the tracepoint is not
+ * enabled. Brilliant stuff that.
+ */
+<span class="hl-purple">#ifdef CONFIG_SMP</span>
+DEFINE_IRQ_VECTOR_EVENT(reschedule);
+DEFINE_IRQ_VECTOR_EVENT(call_function);
+DEFINE_IRQ_VECTOR_EVENT(call_function_single);
+<span class="hl-purple">#endif</span>
+
+<span class="hl-purple">#ifdef CONFIG_X86_MCE_THRESHOLD</span>
+DEFINE_IRQ_VECTOR_EVENT(threshold_apic);
+<span class="hl-purple">#endif</span>
+<span class="hl-purple">#ifdef CONFIG_X86_MCE_AMD</span>
+DEFINE_IRQ_VECTOR_EVENT(deferred_error_apic);
+<span class="hl-purple">#endif</span>
+<span class="hl-purple">#ifdef CONFIG_X86_THERMAL_VECTOR</span>
+DEFINE_IRQ_VECTOR_EVENT(thermal_apic);
+<span class="hl-purple">#endif</span></code></pre>
+    <p>
+      When <code>CONFIG_SMP=n</code>, the preprocessor deletes <code>DEFINE_IRQ_VECTOR_EVENT(reschedule)</code> (and the two
+      <code>call_function*</code> entries) completely. None of the generated helper functions
+      (<code>register_trace_reschedule_entry</code>, <code>unregister_trace_reschedule_entry</code>,
+      <code>check_trace_callback_type_reschedule_entry</code>) are declared anywhere in the translation unit.
+    </p>
+
+    <h3>B. The RV macro: <code>include/rv/instrumentation.h</code></h3>
+    <p>
+      Each <code>rv_attach_trace_probe()</code> / <code>rv_detach_trace_probe()</code> call expands directly into calls to those
+      tracepoint helper functions:
+    </p>
+<pre><code>#define rv_attach_trace_probe(monitor, tp, rv_handler)                  \
+        do {                                                            \
+                <span class="hl-amber">check_trace_callback_type_##tp(rv_handler);</span>             \
+                WARN_ONCE(<span class="hl-amber">register_trace_##tp(rv_handler, NULL)</span>,        \
+                          "fail attaching " monitor " " #tp);           \
+        } while (0)
+
+#define rv_detach_trace_probe(monitor, tp, rv_handler)                  \
+        do {                                                            \
+                <span class="hl-amber">unregister_trace_##tp(rv_handler, NULL);</span>                \
+        } while (0)</code></pre>
+
+    <h3>C. The callers: <code>sts.c</code> and <code>nrp.c</code></h3>
+    <p>
+      Upstream <code>sts.c</code> and <code>nrp.c</code> use C-level <code>if (IS_ENABLED(...))</code> instead of
+      preprocessor <code>#ifdef</code>:
+    </p>
+<pre><code>static void attach_vector_irq(void)
+{
+        rv_attach_trace_probe("sts", local_timer_entry, handle_vector_irq_entry);
+        <span class="hl-red">if (IS_ENABLED(CONFIG_IRQ_WORK))</span>
+                rv_attach_trace_probe("sts", irq_work_entry, handle_vector_irq_entry);
+        <span class="hl-red">if (IS_ENABLED(CONFIG_SMP))</span> {
+                rv_attach_trace_probe("sts", reschedule_entry, handle_vector_irq_entry);
+                rv_attach_trace_probe("sts", call_function_entry, handle_vector_irq_entry);
+                rv_attach_trace_probe("sts", call_function_single_entry, handle_vector_irq_entry);
+        }
+}</code></pre>
+  </section>
+
+  <section>
+    <h2>3. Interactive Comparison: What GCC Sees When <code>CONFIG_SMP=n</code></h2>
+    <p>Toggle between the two guard styles to trace each stage of the C compiler pipeline:</p>
+
+    <div class="tabs">
+      <button class="tab-btn active" onclick="showTab('broken', this)">Pre-existing: if (IS_ENABLED(CONFIG_SMP))</button>
+      <button class="tab-btn" onclick="showTab('fixed', this)">Fixed: #ifdef CONFIG_SMP</button>
+    </div>
+
+    <div id="tab-broken" class="tab-panel active">
+      <div class="pipeline">
+        <div class="stage">
+          <div class="stage-num">Stage 1 · Preprocessor</div>
+          <h4>Expands to <code>if (0)</code></h4>
+          <p><code>IS_ENABLED(CONFIG_SMP)</code> becomes <code>0</code>, and <code>rv_attach_trace_probe</code> expands to <code>register_trace_reschedule_entry(...)</code>.</p>
+        </div>
+        <div class="stage fail">
+          <div class="stage-num">Stage 2 · Parser &amp; Type-Check</div>
+          <h4>FAILS HERE</h4>
+          <p>C requires every identifier in <code>if (0) { ... }</code> to be declared. GCC sees undeclared functions and aborts with <code>-Werror=implicit-function-declaration</code>.</p>
+        </div>
+        <div class="stage">
+          <div class="stage-num">Stage 3 · Optimizer (DCE)</div>
+          <h4>Never reached</h4>
+          <p>Dead-code elimination would have removed the <code>if (0)</code> branch, but compilation already failed in Stage 2.</p>
+        </div>
+      </div>
+
+      <p><strong>Preprocessed C code fed to GCC's parser:</strong></p>
+<pre><code>if (0) {
+        do {
+                <span class="hl-red">check_trace_callback_type_reschedule_entry</span>(handle_vector_irq_entry);
+                WARN_ONCE(<span class="hl-red">register_trace_reschedule_entry</span>(handle_vector_irq_entry, NULL), ...);
+        } while (0);
+        ...
+}</code></pre>
+    </div>
+
+    <div id="tab-fixed" class="tab-panel">
+      <div class="pipeline">
+        <div class="stage ok">
+          <div class="stage-num">Stage 1 · Preprocessor</div>
+          <h4>Strips the block</h4>
+          <p>Because <code>CONFIG_SMP</code> is undefined, the preprocessor removes the entire block before the C parser ever sees it.</p>
+        </div>
+        <div class="stage ok">
+          <div class="stage-num">Stage 2 · Parser &amp; Type-Check</div>
+          <h4>Succeeds</h4>
+          <p>No undeclared tracepoint symbols remain in the token stream. All remaining probes are properly declared.</p>
+        </div>
+        <div class="stage ok">
+          <div class="stage-num">Stage 3 · Codegen &amp; Link</div>
+          <h4>Clean object file</h4>
+          <p>Both <code>sts.o</code> and <code>nrp.o</code> build cleanly with zero warnings under <code>CONFIG_SMP=n</code>.</p>
+        </div>
+      </div>
+
+      <p><strong>Preprocessed C code fed to GCC's parser:</strong></p>
+<pre><code>/* Nothing emitted here for CONFIG_SMP=n — clean! */</code></pre>
+    </div>
+  </section>
+
+  <section>
+    <h2>4. Exact Compiler Error Observed on <code>v7.4-rc2</code></h2>
+    <p>
+      Reproduced with <code>ARCH=x86_64</code>, <code>CONFIG_SMP=n</code>, <code>CONFIG_X86_UP_APIC=y</code>
+      (which selects <code>CONFIG_X86_LOCAL_APIC=y</code>), <code>CONFIG_RV_MON_STS=y</code>, and
+      <code>CONFIG_RV_MON_NRP=y</code>:
+    </p>
+<pre><code>  CC      kernel/trace/rv/monitors/sts/sts.o
+  CC      kernel/trace/rv/monitors/nrp/nrp.o
+In file included from /work/src/kernel/trace/rv/monitors/sts/sts.c:8:
+/work/src/kernel/trace/rv/monitors/sts/sts.c: In function 'attach_vector_irq':
+/work/src/include/rv/instrumentation.h:18:17: <span class="hl-red">error: implicit declaration of function 'check_trace_callback_type_reschedule_entry'</span> [-Werror=implicit-function-declaration]
+/work/src/include/rv/instrumentation.h:19:27: <span class="hl-red">error: implicit declaration of function 'register_trace_reschedule_entry'</span> [-Werror=implicit-function-declaration]
+/work/src/include/rv/instrumentation.h:18:17: <span class="hl-red">error: implicit declaration of function 'check_trace_callback_type_call_function_entry'</span> [-Werror=implicit-function-declaration]
+/work/src/include/rv/instrumentation.h:28:17: <span class="hl-red">error: implicit declaration of function 'unregister_trace_reschedule_entry'</span> [-Werror=implicit-function-declaration]
+...
+cc1: some warnings being treated as errors
+make[6]: *** [kernel/trace/rv/monitors/sts/sts.o] Error 1
+make[6]: *** [kernel/trace/rv/monitors/nrp/nrp.o] Error 1</code></pre>
+
+    <div class="callout success">
+      <strong>Notice what did <em>not</em> fail:</strong> Our six newly added probes used <code>#ifdef CONFIG_X86_MCE_THRESHOLD</code>,
+      <code>#ifdef CONFIG_X86_MCE_AMD</code>, and <code>#ifdef CONFIG_X86_THERMAL_VECTOR</code>, so all six compiled with
+      zero errors on the exact same <code>CONFIG_SMP=n</code> build.
+    </div>
+  </section>
+
+  <section>
+    <h2>5. Rule of Thumb: When to Use <code>IS_ENABLED()</code> vs. <code>#ifdef</code> in Linux</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Situation</th>
+          <th>Use</th>
+          <th>Why</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Callee has a <code>static inline</code> stub in its header when <code>CONFIG_X=n</code></td>
+          <td><span class="badge green">if (IS_ENABLED(CONFIG_X))</span></td>
+          <td>Keeps the code syntax- and type-checked on every build; optimizer strips the dead branch.</td>
+        </tr>
+        <tr>
+          <td>Callee's declaration is hidden behind <code>#ifdef CONFIG_X</code> (no stub)</td>
+          <td><span class="badge amber">#ifdef CONFIG_X</span></td>
+          <td><code>if (0)</code> still requires declarations during parsing; only <code>#ifdef</code> prevents implicit-declaration errors.</td>
+        </tr>
+        <tr>
+          <td>Tracepoints declared inside <code>#ifdef</code> (like <code>irq_vectors.h</code>)</td>
+          <td><span class="badge amber">#ifdef CONFIG_X</span></td>
+          <td><code>register_trace_*</code> / <code>check_trace_callback_type_*</code> are generated by <code>DEFINE_EVENT_FN</code> and do not exist when the <code>#ifdef</code> is false.</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>6. The Clean Fix (Companion Patch)</h2>
+    <div class="grid-2">
+      <div class="card">
+        <h3>Before (broken on x86 UP / <code>IRQ_WORK=n</code>)</h3>
+<pre><code>if (IS_ENABLED(CONFIG_IRQ_WORK))
+        rv_attach_trace_probe("sts", irq_work_entry,
+                              handle_vector_irq_entry);
+if (IS_ENABLED(CONFIG_SMP)) {
+        rv_attach_trace_probe("sts", reschedule_entry,
+                              handle_vector_irq_entry);
+        rv_attach_trace_probe("sts", call_function_entry,
+                              handle_vector_irq_entry);
+        rv_attach_trace_probe("sts", call_function_single_entry,
+                              handle_vector_irq_entry);
+}</code></pre>
+      </div>
+      <div class="card">
+        <h3>After (compiles on SMP &amp; UP)</h3>
+<pre><code><span class="hl-green">#ifdef CONFIG_IRQ_WORK</span>
+rv_attach_trace_probe("sts", irq_work_entry,
+                      handle_vector_irq_entry);
+<span class="hl-green">#endif</span>
+<span class="hl-green">#ifdef CONFIG_SMP</span>
+rv_attach_trace_probe("sts", reschedule_entry,
+                      handle_vector_irq_entry);
+rv_attach_trace_probe("sts", call_function_entry,
+                      handle_vector_irq_entry);
+rv_attach_trace_probe("sts", call_function_single_entry,
+                      handle_vector_irq_entry);
+<span class="hl-green">#endif</span></code></pre>
+      </div>
+    </div>
+    <p>
+      Applying the same change symmetrically in both <code>attach_vector_irq()</code> and <code>detach_vector_irq()</code>
+      for both <code>sts.c</code> and <code>nrp.c</code> makes the guards match <code>arch/x86/include/asm/trace/irq_vectors.h</code>
+      1-for-1 and fixes x86 UP builds cleanly.
+    </p>
+  </section>
+</div>
+
+<script>
+function showTab(id, btn) {
+  document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('tab-' + id).classList.add('active');
+  btn.classList.add('active');
+}
+</script>
+</body>
+</html>
