@@ -24,26 +24,27 @@ headers, and `formal/upstream-rv-audit/check_tables.py` checked them cell by cel
    trace legal in the 18-state JSA canonical model maps to a trace `wip` accepts, and `wip`
    is in `preemptive` exactly when JSA has preemption enabled.
 3. **`opid` guards against JSA (`opid_waking_agrees`, `opid_need_resched_weaker`).**
-   `sched_waking`'s guard agrees exactly with JSA `S02`. `sched_need_resched`'s guard drops
-   the preemption condition, as the upstream documentation states (RCU sets need_resched
-   with only IRQs disabled).
+   With a normalized IRQ value, `sched_waking` agrees with JSA `S02`, and
+   `sched_need_resched` drops the preemption condition, as documented for RCU.
+   On ARM32 with CPSR IRQ flags, the tagged implementation supplies the raw mask
+   `0x80`. Both equality checks reject it (`opid_arm32_irq_mask_mismatch`).
 4. **Stricter than our seven-automaton subsystem (`sts_stricter_than_jsa`,
-   `scpd_snep_sco_outside_subsystem`).** JSA-legal traces that upstream rejects come in two
-   kinds. Some are properties the kernel source guarantees and `sts` adds: `schedule()` is
-   entered with IRQs enabled, `__schedule()` always disables IRQs, switches at most once,
-   and exits with IRQs enabled. The others are JSA specifications outside the subsystem we
-   selected: `scpd`, `snep` and `sco`.
+   `scpd_snep_sco_outside_subsystem`).** The `sts` witnesses expose constraints on IRQ and
+   switch ordering. The other witnesses expose the `scpd`, `snep` and `sco` constraints
+   absent from the selected subsystem. Losing just the `irq_entry` observation can also
+   make `sts` reject a switch it accepts with the full IRQ observation
+   (`sts_rejects_switch_without_irq_entry`).
 5. **Blind spot (`switch_under_thread_preempt_disable_blind_spot`).** A context switch inside
    `schedule()` entered with *thread* preemption disabled breaks JSA's switch law
-   (`S07`/`G06`), yet `wip`, `scpd`, `snep`, `sco` and `sts` all accept it. The
-   `preempt_disable` tracepoint cannot tell a thread's disable from the scheduler's.
+   (`S07`/`G06`), yet `wip`, `scpd`, `snep`, `sco` and `sts` all accept it.
+   Their event labels identify both kinds of disable as `preempt_disable`.
 
 Event maps: one JSA event becomes the tracepoint events it fires. `preempt_disable` and
 `preempt_enable` (preemptirq) fire on both the thread and the scheduler preemption toggles.
 `irq_disable` and `irq_enable` fire on software masking and, through the entry code's
-`trace_hardirqs_off`/`_on`, on hardware IRQ entry and return. Hardware entry is followed by
-`irq_handler_entry` (or an x86 vector entry), which the monitors call `irq_entry`. The maps
-assume complete, ordered delivery on one CPU. -/
+`trace_hardirqs_off`/`_on`, on hardware IRQ entry and return. A subscribed IRQ handler
+or x86 vector entry tracepoint supplies `irq_entry`. The maps assume ordered delivery
+on one CPU and state which IRQ observations are present. -/
 namespace LinuxRV.UpstreamAudit
 
 open UpstreamRV JSA2020 RamadgeWonham.Shared
@@ -385,34 +386,36 @@ theorem jsa_legal_accepted_by_wip (w : List SyncEvent) (q : CoreState)
 
 /-! ### Part 5: `opid` guards -/
 
-/-- The two environment variables of `opid` (`opid.c` `ha_get_env`). -/
+/-- The raw IRQ value and Boolean preemption value returned by `ha_get_env` in `opid.c`. -/
 structure OpidEnv where
-  irqOff : Bool
+  irqOff : UInt64
   preemptOff : Bool
   deriving DecidableEq, Repr
 
 /-- `ha_verify_guards` in `opid.c`, matching `opid.dot`. -/
 def opidGuard : Opid.Event → OpidEnv → Bool
-  | .sched_need_resched, v => v.irqOff
-  | .sched_waking, v => v.irqOff && v.preemptOff
+  | .sched_need_resched, v => v.irqOff == 1
+  | .sched_waking, v => (v.irqOff == 1) && v.preemptOff
 
-/-- What `opid` reads in a JSA state under `CONFIG_PREEMPTION`. `irqs_disabled()` is true
-while IRQs are software-masked or a hardirq is being handled.
+/-- The normalized guard inputs for a JSA state under `CONFIG_PREEMPTION`. The IRQ value
+is 1 while IRQs are software-masked or a hardirq is being handled.
 `(preempt_count() & PREEMPT_MASK) > 0` is true while a thread or the scheduler has
 preemption disabled. At `v7.4-rc2` the probe runs under `guard(srcu_fast_notrace)`
 (`tracepoint.h:315`), and `__srcu_read_lock_fast()` does not touch the preempt count, so the
 `> 0` threshold reads the caller's state. -/
-def opidEnv (q : CoreState) : OpidEnv := ⟨q.2.1 != .noIRQ, q.1 != .enabled⟩
+def opidEnv (q : CoreState) : OpidEnv :=
+  ⟨if q.2.1 == .noIRQ then 0 else 1, q.1 != .enabled⟩
 
-/-- **`sched_waking`: `opid` agrees exactly with JSA `S02`** in every core state. -/
+/-- With a normalized IRQ value, `opid`'s waking guard agrees with JSA `S02` in every core
+state. -/
 theorem opid_waking_agrees (q : CoreState) :
     (jstep q (.notify .waking)).isSome = opidGuard .sched_waking (opidEnv q) := by
   rcases q with ⟨p, i, c⟩
   cases p <;> cases i <;> cases c <;> decide
 
-/-- **`sched_need_resched`: `opid` is weaker than JSA `S02`.** It accepts wherever JSA does,
-and it also accepts need_resched with preemption enabled and IRQs off. The upstream
-documentation calls this deliberate ("can be set by some RCU internals functions"). -/
+/-- With a normalized IRQ value, `opid`'s need-resched guard accepts wherever JSA `S02`
+does. It also accepts need-resched with preemption enabled and IRQs off, as documented
+for RCU. -/
 theorem opid_need_resched_weaker :
     (∀ q, (jstep q (.notify .needResched)).isSome = true →
       opidGuard .sched_need_resched (opidEnv q) = true) ∧
@@ -426,10 +429,41 @@ theorem opid_need_resched_weaker :
 theorem opid_table_trivial (e : Opid.Event) : Opid.step .any e = some .any := by
   cases e <;> rfl
 
+/-- With preemption disabled and the CPSR IRQ mask set, both operations satisfy JSA.
+The tagged guards reject the raw ARM32 mask. Both accept the normalized value. -/
+theorem opid_arm32_irq_mask_mismatch :
+    let q : CoreState := (.disabled, .masked, .thread)
+    let normalized := opidEnv q
+    let raw := { normalized with irqOff := 0x80 }
+    (jstep q (.notify .waking)).isSome = true ∧
+    (jstep q (.notify .needResched)).isSome = true ∧
+    opidGuard .sched_waking raw = false ∧
+    opidGuard .sched_need_resched raw = false ∧
+    opidGuard .sched_waking normalized = true ∧
+    opidGuard .sched_need_resched normalized = true := by
+  decide
+
+/-- Guard input at the two `sched_waking` emissions in `try_to_wake_up()`
+(`kernel/sched/core.c:4332–4377`). The self-wakeup branch preserves the caller's IRQ
+state. The other branch masks IRQs. Both disable preemption and emit only when the state
+check passes. `maskedIrqValue` is the architecture's value for masked IRQs. -/
+def opidWakingInput (maskedIrqValue : UInt64) (selfWakeup stateMatches callerIrqsOff : Bool) :
+    Option OpidEnv :=
+  if stateMatches then
+    some ⟨if !selfWakeup || callerIrqsOff then maskedIrqValue else 0, true⟩
+  else none
+
+/-- After normalization, the waking guard rejects exactly the emitted self-wakeups
+whose callers leave IRQs enabled. The model takes caller reachability as an input. -/
+theorem opid_waking_rejection_normalized (selfWakeup stateMatches callerIrqsOff : Bool) :
+    ((opidWakingInput 1 selfWakeup stateMatches callerIrqsOff).map
+      (opidGuard .sched_waking) == some false) =
+      (stateMatches && selfWakeup && !callerIrqsOff) := by
+  cases selfWakeup <;> cases stateMatches <;> cases callerIrqsOff <;> decide
+
 /-! ### Part 6: Where upstream is stricter than the seven-automaton subsystem -/
 
-/-- JSA events → `sts` tracepoint events. A hardware IRQ fires `irq_disable` in the entry
-code, then `irq_entry`. -/
+/-- JSA events → `sts` tracepoint events when the IRQ entry probe is attached. -/
 def stsMap : SyncEvent → List Sts.Event
   | .irq .localDisable => [.irq_disable]
   | .irq .localEnable => [.irq_enable]
@@ -440,16 +474,10 @@ def stsMap : SyncEvent → List Sts.Event
   | .scheduler .scheduleExit => [.schedule_exit]
   | _ => []
 
-/-- **`sts` encodes four kernel facts that our subsystem leaves open.** Each trace is legal
-in the JSA canonical model, and `sts` rejects its image. At `v7.4-rc2` the kernel source
-satisfies all four:
-1. `schedule()` is never entered with IRQs disabled.
-2. `__schedule()` always disables IRQs (`core.c:7240`) before `rq_lock()` (`:7261`).
-3. It performs at most one `trace_sched_switch()` (`core.c:7386`).
-4. `trace_sched_exit_tp()` (`core.c:7396`, `:5512`) runs after `raw_spin_rq_unlock_irq()`.
-
-For the fourth, `sts` relies on `schedule_exit` arriving with IRQs enabled. JSA permits an
-exit while masked, after which `sts` would reject the next `local_irq_enable`. -/
+/-- Five JSA-legal traces whose images `sts` rejects. They involve entry with IRQs masked,
+exit without any IRQ transition, two switches, an IRQ enable after an accepted masked
+exit, and a single switch after IRQs were enabled and then disabled again. The fourth and
+fifth witnesses also identify the monitor state just before rejection. -/
 theorem sts_stricter_than_jsa :
     let jsaOk := fun w => runW jstep q0 w ≠ none
     let stsRejects := fun w => runW Sts.step Sts.init (w.flatMap stsMap) = none
@@ -459,8 +487,32 @@ theorem sts_stricter_than_jsa :
       .irq .localDisable, .switch .switchIn, .switch .switchIn]
     let w4 : List SyncEvent := [.scheduler .scheduleEntry, .irq .localDisable,
       .irq .localEnable, .irq .localDisable, .scheduler .scheduleExit, .irq .localEnable]
+    let beforeSwitch : List SyncEvent := [.preempt .disableSched, .scheduler .scheduleEntry,
+      .irq .localDisable, .irq .localEnable, .irq .localDisable]
+    let w5 := beforeSwitch ++ [.switch .switchIn]
     (jsaOk w1 ∧ stsRejects w1) ∧ (jsaOk w2 ∧ stsRejects w2) ∧
-    (jsaOk w3 ∧ stsRejects w3) ∧ (jsaOk w4 ∧ stsRejects w4) := by
+    (jsaOk w3 ∧ stsRejects w3) ∧
+    (jsaOk w4 ∧ runW Sts.step Sts.init (w4.dropLast.flatMap stsMap) = some .can_sched ∧
+      stsRejects w4) ∧
+    (jsaOk w5 ∧ runW Sts.step Sts.init (beforeSwitch.flatMap stsMap) = some .enable_to_exit ∧
+      stsRejects w5) := by
+  decide
+
+/-- An IRQ between scheduler entry and the scheduler's own IRQ disable is legal in JSA.
+If the vector has no entry probe attached to `sts`, the IRQ return moves `sts` to
+`enable_to_exit`. The scheduler's IRQ disable leaves it there, and the switch is rejected.
+With the entry probe, the same switch reaches `switching`. -/
+theorem sts_rejects_switch_without_irq_entry :
+    let beforeSwitch : List SyncEvent := [.preempt .disableSched, .scheduler .scheduleEntry,
+      .irq .hwDisable, .irq .hwEnable, .irq .localDisable]
+    let w := beforeSwitch ++ [.switch .switchIn]
+    let withoutIrqEntry : SyncEvent → List Sts.Event
+      | .irq .hwDisable => [.irq_disable]
+      | e => stsMap e
+    runW jstep q0 w ≠ none ∧
+    runW Sts.step Sts.init (w.flatMap stsMap) = some .switching ∧
+    runW Sts.step Sts.init (beforeSwitch.flatMap withoutIrqEntry) = some .enable_to_exit ∧
+    runW Sts.step Sts.init (w.flatMap withoutIrqEntry) = none := by
   decide
 
 /-- JSA events → `scpd`/`snep` tracepoint events. -/
@@ -498,15 +550,14 @@ theorem scpd_snep_sco_outside_subsystem :
         ([SyncEvent.scheduler .scheduleEntry, .taskState .setRunnable].flatMap scoMap) = none) := by
   decide
 
-/-! ### Part 7: A JSA switch law no upstream monitor checks -/
+/-! ### Part 7: A JSA switch law missed by the five modeled monitors -/
 
 /-- **Blind spot.** Disable preemption in thread context, enter `schedule()`, mask IRQs, and
 switch. JSA rejects the switch, because `S07`/`G06` require preemption disabled *for
-scheduling*. All five per-CPU upstream monitors accept the trace. Upstream sees one
-`preempt_disable` tracepoint for both kinds of disable, so no automaton over these events
-can separate them. The kernel itself catches this case in `schedule_debug()` (`core.c:7236`),
-whose `in_atomic_preempt_off()` check (`:6169`) reports "scheduling while atomic". RV does
-not. -/
+scheduling*. The five modeled per-CPU tables accept the projected trace. The comparison
+uses event labels. The raw tracepoint also carries caller and parent IPs. The kernel's
+`schedule_debug()` (`core.c:7236`) checks for extra preemption nesting via
+`in_atomic_preempt_off()` (`:6169`) and can report "scheduling while atomic". -/
 theorem switch_under_thread_preempt_disable_blind_spot :
     let w : List SyncEvent :=
       [.preempt .disable, .scheduler .scheduleEntry, .irq .localDisable, .switch .switchIn]
@@ -518,8 +569,8 @@ theorem switch_under_thread_preempt_disable_blind_spot :
     runW Sts.step Sts.init (w.flatMap stsMap) ≠ none := by
   decide
 
-/-- The two JSA disables have the same image in every upstream monitor that sees preemption,
-so the blind spot is one of observation, not automaton design. -/
+/-- The modeled maps that observe preemption toggles give both JSA disables the same
+event label. -/
 theorem thread_and_sched_disable_same_image :
     wipMap (.preempt .disable) = wipMap (.preempt .disableSched) ∧
     scpdMap (.preempt .disable) = scpdMap (.preempt .disableSched) ∧

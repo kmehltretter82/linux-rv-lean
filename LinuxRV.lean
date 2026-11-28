@@ -15,3 +15,4 @@ import LinuxRV.IRQVectors
 import LinuxRV.IRQStateObservability
 import Definitions.Def_UpstreamRV_v7_4
 import LinuxRV.UpstreamAudit
+import LinuxRV.UpstreamTaskAudit
