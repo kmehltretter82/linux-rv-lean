@@ -1,0 +1,177 @@
+From 2e001c853ed477e72040f67537deead440b778b5 Mon Sep 17 00:00:00 2001
+From: Karl Mehltretter <kmehltretter@gmail.com>
+Date: Sat, 28 Nov 2026 19:29:43 +0100
+Subject: [PATCH] rv: sts, nrp: Fix missing x86 IRQ vector entry events
+
+On x86 with CONFIG_X86_LOCAL_APIC, the sts and nrp monitors subscribe to
+irq_handler_entry and five system-vector entry tracepoints
+(local_timer_entry, irq_work_entry, reschedule_entry,
+call_function_entry, and call_function_single_entry).
+
+Other x86 interrupt entry paths, including DEFINE_IDTENTRY_SYSVEC
+handlers and the catch-all spurious_interrupt() handler, still perform
+IRQ entry and exit accounting without invoking irq_handler_entry.
+
+When such an interrupt arrives in __schedule() between
+trace_sched_entry_tp() and local_irq_disable(), sts observes irq_disable
+and irq_enable but misses the intervening irq_entry event. This causes a
+false violation on the subsequent context switch:
+
+  can_sched x schedule_entry -> scheduling
+  scheduling x irq_disable -> disable_to_switch
+  disable_to_switch x irq_enable -> enable_to_exit
+  enable_to_exit x irq_disable -> enable_to_exit
+  error_sts: event sched_switch not expected in the state enable_to_exit
+
+When such an interrupt arrives during the initiation of normal preemption
+in preempt_schedule_common() before preemption is disabled, the missing
+irq_entry event also prevents nrp from transitioning from rescheduling to
+preempt_irq. The interrupt-return preemption then moves nrp to
+any_thread_running, and the resumed preemption triggers a false violation:
+
+  any_thread_running x sched_need_resched -> rescheduling
+  rescheduling x schedule_entry_preempt -> any_thread_running
+  error_nrp: event schedule_entry_preempt not expected in the state
+  any_thread_running
+
+Subscribe both monitors to the other six entry tracepoints currently
+provided by the x86_irq_vector event class, using the configuration guards
+from arch/x86/include/asm/trace/irq_vectors.h: spurious_apic_entry,
+error_apic_entry, x86_platform_ipi_entry, threshold_apic_entry,
+deferred_error_apic_entry, and thermal_apic_entry.
+
+This completes coverage of the x86_irq_vector entry tracepoints (11/11).
+It does not cover x86 system vectors without a corresponding tracepoint,
+such as KVM posted-interrupt IPIs; those require a separate architectural
+solution.
+
+Tested on x86_64 QEMU with v7.4-rc2 using synchronized LAPIC self-IPIs in
+the affected windows. For both monitors, RESCHEDULE_VECTOR,
+X86_PLATFORM_IPI_VECTOR, and ERROR_APIC_VECTOR completed all three shots
+without an error. The latter two vectors reproduced an error on every
+synchronized shot without this fix.
+
+Also compile-tested both monitors on x86_64 SMP, x86_64 UP with a local
+APIC, x86_32 UP without a local APIC, and x86_64 with all three optional
+MCE and thermal tracepoint guards enabled.
+
+Fixes: d0096c2f9cfc ("rv: Replace tss and sncid monitors with more complete sts")
+Fixes: e8440a88e56b ("rv: Add nrp and sssw per-task monitors")
+Cc: stable@vger.kernel.org
+Signed-off-by: Karl Mehltretter <kmehltretter@gmail.com>
+---
+ kernel/trace/rv/monitors/nrp/nrp.c | 24 ++++++++++++++++++++++++
+ kernel/trace/rv/monitors/sts/sts.c | 24 ++++++++++++++++++++++++
+ 2 files changed, 48 insertions(+)
+
+diff --git a/kernel/trace/rv/monitors/nrp/nrp.c b/kernel/trace/rv/monitors/nrp/nrp.c
+index 48a268b..a3db5cf 100644
+--- a/kernel/trace/rv/monitors/nrp/nrp.c
++++ b/kernel/trace/rv/monitors/nrp/nrp.c
+@@ -29,6 +29,9 @@ static void handle_vector_irq_entry(void *data, int vector)
+ static void attach_vector_irq(void)
+ {
+ 	rv_attach_trace_probe("nrp", local_timer_entry, handle_vector_irq_entry);
++	rv_attach_trace_probe("nrp", spurious_apic_entry, handle_vector_irq_entry);
++	rv_attach_trace_probe("nrp", error_apic_entry, handle_vector_irq_entry);
++	rv_attach_trace_probe("nrp", x86_platform_ipi_entry, handle_vector_irq_entry);
+ #ifdef CONFIG_IRQ_WORK
+ 	rv_attach_trace_probe("nrp", irq_work_entry, handle_vector_irq_entry);
+ #endif
+@@ -37,11 +40,23 @@ static void attach_vector_irq(void)
+ 	rv_attach_trace_probe("nrp", call_function_entry, handle_vector_irq_entry);
+ 	rv_attach_trace_probe("nrp", call_function_single_entry, handle_vector_irq_entry);
+ #endif
++#ifdef CONFIG_X86_MCE_THRESHOLD
++	rv_attach_trace_probe("nrp", threshold_apic_entry, handle_vector_irq_entry);
++#endif
++#ifdef CONFIG_X86_MCE_AMD
++	rv_attach_trace_probe("nrp", deferred_error_apic_entry, handle_vector_irq_entry);
++#endif
++#ifdef CONFIG_X86_THERMAL_VECTOR
++	rv_attach_trace_probe("nrp", thermal_apic_entry, handle_vector_irq_entry);
++#endif
+ }
+ 
+ static void detach_vector_irq(void)
+ {
+ 	rv_detach_trace_probe("nrp", local_timer_entry, handle_vector_irq_entry);
++	rv_detach_trace_probe("nrp", spurious_apic_entry, handle_vector_irq_entry);
++	rv_detach_trace_probe("nrp", error_apic_entry, handle_vector_irq_entry);
++	rv_detach_trace_probe("nrp", x86_platform_ipi_entry, handle_vector_irq_entry);
+ #ifdef CONFIG_IRQ_WORK
+ 	rv_detach_trace_probe("nrp", irq_work_entry, handle_vector_irq_entry);
+ #endif
+@@ -50,6 +65,15 @@ static void detach_vector_irq(void)
+ 	rv_detach_trace_probe("nrp", call_function_entry, handle_vector_irq_entry);
+ 	rv_detach_trace_probe("nrp", call_function_single_entry, handle_vector_irq_entry);
+ #endif
++#ifdef CONFIG_X86_MCE_THRESHOLD
++	rv_detach_trace_probe("nrp", threshold_apic_entry, handle_vector_irq_entry);
++#endif
++#ifdef CONFIG_X86_MCE_AMD
++	rv_detach_trace_probe("nrp", deferred_error_apic_entry, handle_vector_irq_entry);
++#endif
++#ifdef CONFIG_X86_THERMAL_VECTOR
++	rv_detach_trace_probe("nrp", thermal_apic_entry, handle_vector_irq_entry);
++#endif
+ }
+ 
+ #else
+diff --git a/kernel/trace/rv/monitors/sts/sts.c b/kernel/trace/rv/monitors/sts/sts.c
+index b5ff582..710fb87 100644
+--- a/kernel/trace/rv/monitors/sts/sts.c
++++ b/kernel/trace/rv/monitors/sts/sts.c
+@@ -30,6 +30,9 @@ static void handle_vector_irq_entry(void *data, int vector)
+ static void attach_vector_irq(void)
+ {
+ 	rv_attach_trace_probe("sts", local_timer_entry, handle_vector_irq_entry);
++	rv_attach_trace_probe("sts", spurious_apic_entry, handle_vector_irq_entry);
++	rv_attach_trace_probe("sts", error_apic_entry, handle_vector_irq_entry);
++	rv_attach_trace_probe("sts", x86_platform_ipi_entry, handle_vector_irq_entry);
+ #ifdef CONFIG_IRQ_WORK
+ 	rv_attach_trace_probe("sts", irq_work_entry, handle_vector_irq_entry);
+ #endif
+@@ -38,11 +41,23 @@ static void attach_vector_irq(void)
+ 	rv_attach_trace_probe("sts", call_function_entry, handle_vector_irq_entry);
+ 	rv_attach_trace_probe("sts", call_function_single_entry, handle_vector_irq_entry);
+ #endif
++#ifdef CONFIG_X86_MCE_THRESHOLD
++	rv_attach_trace_probe("sts", threshold_apic_entry, handle_vector_irq_entry);
++#endif
++#ifdef CONFIG_X86_MCE_AMD
++	rv_attach_trace_probe("sts", deferred_error_apic_entry, handle_vector_irq_entry);
++#endif
++#ifdef CONFIG_X86_THERMAL_VECTOR
++	rv_attach_trace_probe("sts", thermal_apic_entry, handle_vector_irq_entry);
++#endif
+ }
+ 
+ static void detach_vector_irq(void)
+ {
+ 	rv_detach_trace_probe("sts", local_timer_entry, handle_vector_irq_entry);
++	rv_detach_trace_probe("sts", spurious_apic_entry, handle_vector_irq_entry);
++	rv_detach_trace_probe("sts", error_apic_entry, handle_vector_irq_entry);
++	rv_detach_trace_probe("sts", x86_platform_ipi_entry, handle_vector_irq_entry);
+ #ifdef CONFIG_IRQ_WORK
+ 	rv_detach_trace_probe("sts", irq_work_entry, handle_vector_irq_entry);
+ #endif
+@@ -51,6 +66,15 @@ static void detach_vector_irq(void)
+ 	rv_detach_trace_probe("sts", call_function_entry, handle_vector_irq_entry);
+ 	rv_detach_trace_probe("sts", call_function_single_entry, handle_vector_irq_entry);
+ #endif
++#ifdef CONFIG_X86_MCE_THRESHOLD
++	rv_detach_trace_probe("sts", threshold_apic_entry, handle_vector_irq_entry);
++#endif
++#ifdef CONFIG_X86_MCE_AMD
++	rv_detach_trace_probe("sts", deferred_error_apic_entry, handle_vector_irq_entry);
++#endif
++#ifdef CONFIG_X86_THERMAL_VECTOR
++	rv_detach_trace_probe("sts", thermal_apic_entry, handle_vector_irq_entry);
++#endif
+ }
+ 
+ #else
+-- 
+2.39.5 (Apple Git-154)
+

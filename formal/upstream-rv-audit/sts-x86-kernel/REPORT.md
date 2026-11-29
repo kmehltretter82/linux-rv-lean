@@ -76,17 +76,43 @@ event_sts: enable_to_exit x schedule_exit -> can_sched (final)
 
 ## Patch & compile verification
 
-- Patch: `0001-rv-sts-nrp-Fix-missing-x86-IRQ-vector-entry-events.patch` (generated via `git format-patch -1` with `Fixes:` tags and `Signed-off-by:`)
+- Patch: `0001-rv-sts-nrp-Fix-missing-x86-IRQ-vector-entry-events.patch`
+  (generated via `git format-patch -1` with `Fixes:`, `Cc: stable`, and
+  `Signed-off-by:` trailers). It is based on the exact UP-build fix posted as
+  `<20261128200157.6496-1-kmehltretter@gmail.com>`, so the new vector probes
+  coexist with the `CONFIG_IRQ_WORK` and `CONFIG_SMP` preprocessor guards.
 - Live `nrp` QEMU reproduction (`v7.4-rc2`, `x86_64`, identical test-only LAPIC self-IPI hook at the top of `preempt_schedule_common()` before `preempt_disable_notrace()`):
   - Without fix: `RESCHEDULE_VECTOR` (`0xfd`) 0/3 errors; `X86_PLATFORM_IPI_VECTOR` (`0xf7`) 2/3 `error_nrp` (every synchronized shot from `any_thread_running`; shot 2 restarted the cold slot in `preempt_irq`); `ERROR_APIC_VECTOR` (`0xfe`) 2/3 `error_nrp`.
   - With fix: 0/3 `error_nrp` across all three vectors (`rescheduling -> preempt_irq -> nested_preempt -> any_thread_running`).
-- Compile-tested both `kernel/trace/rv/monitors/sts/sts.o` and
-  `kernel/trace/rv/monitors/nrp/nrp.o` on `ARCH=x86_64` with:
-  1. `CONFIG_SMP=y`, `CONFIG_X86_MCE_THRESHOLD=n`, `CONFIG_X86_MCE_AMD=n`, `CONFIG_X86_THERMAL_VECTOR=n`
-  2. `CONFIG_SMP=y`, `CONFIG_X86_MCE=y`, `CONFIG_X86_MCE_AMD=y`, `CONFIG_X86_MCE_THRESHOLD=y`
-  3. `CONFIG_SMP=n` (UP) with `CONFIG_X86_LOCAL_APIC=y`: all 6 newly added `#ifdef`-guarded probes compiled cleanly, while the **pre-existing** `if (IS_ENABLED(CONFIG_SMP))` blocks in upstream `sts.c` and `nrp.c` failed with implicit declaration errors on `reschedule_entry` / `call_function_entry` / `call_function_single_entry` (separate pre-existing build bug because `irq_vectors.h` guards those declarations with `#ifdef CONFIG_SMP`).
-- Remaining scope note: `DEFINE_IDTENTRY_SYSVEC` handlers without an
-  `x86_irq_vector` tracepoint (e.g. KVM posted-interrupt IPIs, Hyper-V/Xen
-  callbacks, guest-mediated PMI) still emit `irq_disable`/`irq_enable` without
-  an entry probe; closing those completely is a separate architectural task
-  (generic IRQ-boundary tracepoint).
+
+The rebased patch was revalidated on 2026-11-29:
+
+- Both monitor objects compile with the x86 cross-compiler in four
+  configurations: x86_64 SMP, x86_64 UP with `CONFIG_X86_LOCAL_APIC=y`,
+  x86_32 UP without a local APIC, and x86_64 SMP with
+  `CONFIG_X86_MCE_AMD=y`, `CONFIG_X86_MCE_THRESHOLD=y`, and
+  `CONFIG_X86_THERMAL_VECTOR=y`.
+- The matched-kernel QEMU tests were rebuilt with the exact rebased monitor
+  sources. For both `sts` and `nrp`, all three synchronized deliveries of
+  `RESCHEDULE_VECTOR`, `X86_PLATFORM_IPI_VECTOR`, and `ERROR_APIC_VECTOR`
+  reached the intended window and produced 0/3 monitor errors. The traces
+  show the added event restoring the expected `irq_entry` transition.
+- `git diff --check` passes. `scripts/checkpatch.pl` reports no errors and no
+  style warnings; its only two warnings are the expected unresolved `Fixes:`
+  hashes because the small patch-construction repository does not contain
+  the full upstream history.
+
+## Scope boundary
+
+The patch subscribes to every entry event currently provided by the
+`x86_irq_vector` event class (11/11), matching the event set already consumed
+by `arch/x86/kernel/trace.c` for osnoise IRQ accounting. Registration and
+unregistration are symmetric, and each optional probe uses the same Kconfig
+guard as its tracepoint definition.
+
+Some `DEFINE_IDTENTRY_SYSVEC` handlers have no `x86_irq_vector` tracepoint at
+all, including KVM posted-interrupt IPIs, Hyper-V/Xen callbacks, and the
+guest-mediated PMI. They can still emit `irq_disable`/`irq_enable` without an
+entry event. Covering them requires an x86-wide tracepoint/API change rather
+than another local subscription in the RV monitors, so it should be handled
+as a separate architectural follow-up.
