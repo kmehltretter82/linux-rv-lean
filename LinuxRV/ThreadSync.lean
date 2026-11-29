@@ -153,7 +153,7 @@ theorem wakeup_run_lift (q : WakeupControls) (w : List WakeupSpecEvent) :
     cases wakeupGuarded.δ e q with
     | none => rfl
     | some r =>
-      simp only [Option.map_some, Option.bind_some]
+      simp only [Option.bind_some]
       exact ih r
 
 theorem wakeup_run_agrees_lift (w : List WakeupSpecEvent) :
@@ -172,7 +172,7 @@ theorem wakeup_exec_iff_guarded (w : List WakeupSpecEvent) :
     | none =>
         simp [hg] at hq
         cases hq
-    | some r => exact ⟨r, by simpa [hg]⟩
+    | some r => exact ⟨r, rfl⟩
   · rintro ⟨r, hr⟩
     exact ⟨wakeupLift r, by rw [wakeup_run_agrees_lift, hr]; rfl⟩
 
@@ -194,7 +194,7 @@ private theorem map_lift_some_iff' (x : Option WakeupControls) (q : WakeupContro
     x.map wakeupLift = some q ↔ x = some (wakeupProj q) ∧ wakeupConsistent q := by
   cases x with
   | none =>
-    simp [wakeupLift, withWakeupPhase, wakeupConsistent, wakeupProj]
+    simp [wakeupConsistent, wakeupProj]
   | some a =>
     rcases q with ⟨c, s⟩
     simp only [wakeupLift, withWakeupPhase, wakeupConsistent, wakeupProj, Option.map_some,
@@ -299,15 +299,15 @@ private theorem wakeupWithoutS17_project_run {p p' : PreemptState} {i i' : IRQSt
         | preempt a =>
           cases hp : g06.δ a p <;> cases hs : s02.δ (.preempt a) s <;>
             simp [wakeupProduct, wakeupControlStep, wakeupWithoutS17, hp, hs] <;>
-            intro hstep <;> cases hstep <;> rfl
+            (intro hstep; cases hstep; try rfl)
         | irq a =>
           cases hi : s17.δ a i <;> cases hs : s02.δ (.irq a) s <;>
             simp [wakeupProduct, wakeupControlStep, wakeupWithoutS17, hi, hs] <;>
-            intro hstep <;> cases hstep <;> rfl
+            (intro hstep; cases hstep; try rfl)
         | notify n =>
           cases hs : s02.δ (.notify n) s <;>
-            simp [wakeupProduct, wakeupControlStep, wakeupWithoutS17, hs] <;>
-            intro hstep <;> cases hstep <;> rfl
+            simp [wakeupProduct, wakeupControlStep, wakeupWithoutS17, hs]
+          intro hstep; cases hstep; rfl
       rw [hproj]
       exact ih h
 
@@ -363,15 +363,15 @@ private theorem wakeupWithoutG06_project_run {i i' : IRQState} {p p' : PreemptSt
         | irq a =>
           cases hi : s17.δ a i <;> cases hs : s02.δ (.irq a) s <;>
             simp [wakeupProduct, wakeupControlStep, wakeupWithoutG06, hi, hs] <;>
-            intro hstep <;> cases hstep <;> rfl
+            (intro hstep; cases hstep; try rfl)
         | preempt a =>
           cases hp : g06.δ a p <;> cases hs : s02.δ (.preempt a) s <;>
             simp [wakeupProduct, wakeupControlStep, wakeupWithoutG06, hp, hs] <;>
-            intro hstep <;> cases hstep <;> rfl
+            (intro hstep; cases hstep; try rfl)
         | notify n =>
           cases hs : s02.δ (.notify n) s <;>
-            simp [wakeupProduct, wakeupControlStep, wakeupWithoutG06, hs] <;>
-            intro hstep <;> cases hstep <;> rfl
+            simp [wakeupProduct, wakeupControlStep, wakeupWithoutG06, hs]
+          intro hstep; cases hstep; rfl
       rw [hproj]
       exact ih h
 

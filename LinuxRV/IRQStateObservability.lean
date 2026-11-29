@@ -909,4 +909,581 @@ theorem no_record_view_certifies_absence (x : List Episode)
   have ⟨hv, hf, _, hfull⟩ := every_e1a_free_execution_has_valid_twin x (fun ep hep => (h ep hep).1)
   exact ⟨x.flatMap twin, hv, hf, by rw [hfull (fun ep hep => (h ep hep).2)]⟩
 
+/-! ### Part 8: Extended kernel model (PREEMPT_RT `sched_switch` & E3, nested hardirq depth > 1, NMIs, `ksoftirqd`)
+
+This section lifts the four scope boundaries noted at the top of the file while keeping Parts 1–7
+unchanged:
+1. **Nested hardirq depth `> 1` and nested softirq raises:** `hardDispatch` suppresses every
+   boundary event with `depth > 1` and `hard = true`. Arbitrary-depth valid nesting (including
+   softirq raises inside depth `≥ 2` handlers served by the outer depth-1 exit) is fault-free and
+   causes zero false alarms (`irqstate_accepts_deep_nested_hardirq`). Conversely, a depth-2
+   half-raw pairing bug (nested E1a) is suppressed by `hardDispatch` and goes completely undetected
+   by `irqstate` (`nested_e1a_invisible_to_irqstate`).
+2. **NMIs (`nmi_enter`/`nmi_exit`):** NMIs adjust `nmiDepth` without touching `HARDIRQ_OFFSET` or
+   emitting any `irqstate` tracepoint. Valid NMIs are silent and fault-free; an NMI that illegally
+   raises a softirq produces zero tracepoint records and is invisible to every record-view monitor
+   (`nmi_fault_invisible_to_every_record_view`).
+3. **`ksoftirqd` wakeups (`wakeup_softirqd()`):** Deferring pending softirq work to `ksoftirqd`
+   returns cleanly from hardirq (`ksoftirqdWoken = true`), executes `handle_softirqs()` in task
+   context, causes zero `irqstate` reactions (`irq_then_ksoftirqd_valid`), and emits the exact
+   same record sequence as E4 (`ksoftirqd_matches_e4_records`).
+4. **PREEMPT_RT `sched_switch` and E3:** Models `rtSwitch` suspend-then-resume transitions
+   (`true → false`, `false → true`, `true → true`), proving valid RT switches cause no false alarms
+   (`rt_valid_switch_accepted`), `sched_switch` in hardirq (E3a) is caught by `irqstate`
+   (`e3_switch_in_hardirq_detected`), lockdep softirq-context corruption (E3b) is invisible to
+   `irqstate` (`e3_lockdep_invisible_to_irqstate`), and a continuous cross-check counts every E3b
+   mismatch whereas one-shot lockdep (`debug_locks = 0`) stops after reporting at most one
+   (`crossCheck_counts_every_e3_vs_oneShot_lockdep`). -/
+
+namespace Extended
+
+/-- Extended per-CPU kernel state adding `nmiDepth`, lockdep's softirq-context flag `ldSoft`,
+`ksoftirqdWoken`, and a preempted RT task's saved `serving` flag. -/
+structure ExtState where
+  hardDepth : Nat
+  nmiDepth : Nat
+  serving : Bool
+  ldHard : Nat
+  ldSaved : Bool
+  ldSoft : Bool
+  pending : Bool
+  ksoftirqdWoken : Bool
+  acctOpen : Bool
+  savedTaskServing : Bool
+  deriving DecidableEq, Repr
+
+def ek0 : ExtState := ⟨0, 0, false, 0, false, false, false, false, false, false⟩
+
+/-- Tracepoint events including PREEMPT_RT `sched_switch(prevServing, nextServing)`. -/
+inductive ExtTpEvent where
+  | hardEntry
+  | hardExit
+  | softEntry (fromHard : Bool)
+  | softExit (fromHard : Bool)
+  | rtSwitch (prevServing nextServing : Bool)
+  deriving DecidableEq, Repr
+
+/-- Full sampled record at an extended tracepoint (note `nmiDepth` and `ksoftirqdWoken` are
+not sampled by `irqstate`). -/
+structure ExtTpRecord where
+  ev : ExtTpEvent
+  depth : Nat
+  hard : Bool
+  serving : Bool
+  ldHard : Nat
+  ldSoft : Bool
+  deriving DecidableEq, Repr
+
+/-- Standard `irqstate` observation (without lockdep fields). -/
+structure ExtStdObs where
+  ev : ExtTpEvent
+  depth : Nat
+  hard : Bool
+  serving : Bool
+  deriving DecidableEq, Repr
+
+def extStdView (r : ExtTpRecord) : ExtStdObs := ⟨r.ev, r.depth, r.hard, r.serving⟩
+
+/-- Extended kernel faults checked at kernel checkpoints. -/
+inductive ExtFault where
+  | tickOutsideHardirq
+  | tickOutsideLockdepHardirq
+  | softirqLeftPending
+  | hardirqAccountingOpen
+  | nestedHardirqAcctSkipped
+  | nmiSoftirqRaised
+  | rtSwitchInHardirq
+  | rtLockdepSoftirqMismatch
+  deriving DecidableEq, Repr
+
+/-- Extended primitive kernel microsteps. -/
+inductive ExtMicro where
+  | pcAddHard
+  | pcSubHard
+  | nmiEnter
+  | nmiExit
+  | ldHardEnter
+  | ldHardExit
+  | acctEnter
+  | acctExit
+  | acctExitSkippedNested
+  | raise
+  | nmiRaiseIllegal
+  | wakeupKsoftirqd
+  | swapToSoft
+  | swapToHard
+  | bhServeBegin
+  | bhServeEnd
+  | ldSoftStart
+  | ldSoftEnd
+  | ldSoftCorrupt
+  | servePending
+  | tickIrqExit
+  | irqReturn
+  | rtContextSwitch (nextServing : Bool)
+  | checkRtSoftirqLockdep
+  | tp (ev : ExtTpEvent)
+  deriving DecidableEq, Repr
+
+def extSample (k : ExtState) (ev : ExtTpEvent) : ExtTpRecord :=
+  ⟨ev, k.hardDepth, k.hardDepth != 0, k.serving, k.ldHard, k.ldSoft⟩
+
+def stepExtMicro (k : ExtState) : ExtMicro → ExtState × Option ExtTpRecord × List ExtFault
+  | .pcAddHard => ({ k with hardDepth := k.hardDepth + 1 }, none, [])
+  | .pcSubHard => ({ k with hardDepth := k.hardDepth - 1 }, none, [])
+  | .nmiEnter => ({ k with nmiDepth := k.nmiDepth + 1 }, none, [])
+  | .nmiExit => ({ k with nmiDepth := k.nmiDepth - 1 }, none, [])
+  | .ldHardEnter => ({ k with ldHard := k.ldHard + 1 }, none, [])
+  | .ldHardExit => ({ k with ldHard := k.ldHard - 1 }, none, [])
+  | .acctEnter => ({ k with acctOpen := true }, none, [])
+  | .acctExit => ({ k with acctOpen := false }, none, [])
+  | .acctExitSkippedNested => (k, none, [.nestedHardirqAcctSkipped])
+  | .raise => ({ k with pending := true }, none, [])
+  | .nmiRaiseIllegal =>
+      ({ k with pending := true }, none, if k.nmiDepth != 0 then [.nmiSoftirqRaised] else [])
+  | .wakeupKsoftirqd => ({ k with ksoftirqdWoken := true }, none, [])
+  | .swapToSoft => ({ k with hardDepth := k.hardDepth - 1, serving := true }, none, [])
+  | .swapToHard => ({ k with hardDepth := k.hardDepth + 1, serving := false }, none, [])
+  | .bhServeBegin => ({ k with serving := true }, none, [])
+  | .bhServeEnd => ({ k with serving := false }, none, [])
+  | .ldSoftStart =>
+      if k.ldHard != 0 then
+        ({ k with ldHard := k.ldHard - 1, ldSaved := true, ldSoft := true }, none, [])
+      else ({ k with ldSaved := false, ldSoft := true }, none, [])
+  | .ldSoftEnd =>
+      if k.ldSaved then
+        ({ k with ldHard := k.ldHard + 1, ldSaved := false, ldSoft := false }, none, [])
+      else ({ k with ldSoft := false }, none, [])
+  | .ldSoftCorrupt => ({ k with ldSoft := false }, none, [])
+  | .servePending => ({ k with pending := false, ksoftirqdWoken := false }, none, [])
+  | .tickIrqExit =>
+      (k, none,
+        (if k.hardDepth == 0 then [.tickOutsideHardirq] else []) ++
+        (if k.ldHard == 0 then [.tickOutsideLockdepHardirq] else []))
+  | .irqReturn =>
+      if k.hardDepth == 0 && !k.serving && k.nmiDepth == 0 then
+        (k, none,
+          (if k.acctOpen then [.hardirqAccountingOpen] else []) ++
+          (if k.pending && !k.ksoftirqdWoken then [.softirqLeftPending] else []))
+      else (k, none, [])
+  | .rtContextSwitch nextServing =>
+      let prev := k.serving
+      let r := extSample k (.rtSwitch prev nextServing)
+      let flts :=
+        (if k.hardDepth != 0 then [ExtFault.rtSwitchInHardirq] else []) ++
+        (if prev && !k.ldSoft then [ExtFault.rtLockdepSoftirqMismatch] else [])
+      ({ k with serving := nextServing, ldSoft := nextServing, savedTaskServing := prev },
+        some r, flts)
+  | .checkRtSoftirqLockdep =>
+      (k, none, if k.serving != k.ldSoft then [.rtLockdepSoftirqMismatch] else [])
+  | .tp ev => (k, some (extSample k ev), [])
+
+def runExtMicro (k : ExtState) : List ExtMicro → ExtState × List ExtTpRecord × List ExtFault
+  | [] => (k, [], [])
+  | μ :: rest =>
+    let r := stepExtMicro k μ
+    let t := runExtMicro r.1 rest
+    (t.1, r.2.1.toList ++ t.2.1, r.2.2 ++ t.2.2)
+
+theorem runExtMicro_append (k : ExtState) (p q : List ExtMicro) :
+    runExtMicro k (p ++ q) =
+      ((runExtMicro (runExtMicro k p).1 q).1,
+       (runExtMicro k p).2.1 ++ (runExtMicro (runExtMicro k p).1 q).2.1,
+       (runExtMicro k p).2.2 ++ (runExtMicro (runExtMicro k p).1 q).2.2) := by
+  induction p generalizing k with
+  | nil => simp [runExtMicro]
+  | cons μ rest ih => simp [runExtMicro, ih, List.append_assoc]
+
+/-- Map an extended standard observation to `IRQVectors.S.Call` entries, matching `irqstate.c`
+(including PREEMPT_RT `sched_switch` suspend-then-resume ordering). -/
+def extCallsOf (o : ExtStdObs) : List S.Call :=
+  match o.ev with
+  | .hardEntry => [.hard true o.depth ⟨o.hard, o.serving⟩]
+  | .hardExit => [.hard false o.depth ⟨o.hard, o.serving⟩]
+  | .softEntry fh => [.soft true fh ⟨o.hard, o.serving⟩]
+  | .softExit fh => [.soft false fh ⟨o.hard, o.serving⟩]
+  | .rtSwitch prev next =>
+      (if prev then [.suspend ⟨o.hard, o.serving⟩] else []) ++
+      (if next then [.resume ⟨o.hard, o.serving⟩] else [])
+
+/-- Run the modeled v2 `irqstate` monitor on an extended observation stream. -/
+def extIrqstate (m : Option IRQState.State) (os : List ExtStdObs) :
+    List Bool × Option IRQState.State :=
+  S.execute m (os.flatMap extCallsOf)
+
+theorem extIrqstate_append (m : Option IRQState.State) (a b : List ExtStdObs) :
+    extIrqstate m (a ++ b) =
+      ((extIrqstate m a).1 ++ (extIrqstate (extIrqstate m a).2 b).1,
+       (extIrqstate (extIrqstate m a).2 b).2) := by
+  simp [extIrqstate, execute_append, List.flatMap_append]
+
+/-! #### 8.1 Nested hardirq depth `> 1` and nested softirq raises -/
+
+def extEnterRcu : List ExtMicro := [.pcAddHard, .ldHardEnter, .acctEnter, .tp .hardEntry]
+def extExitRcuTail : List ExtMicro := [.tickIrqExit, .tp .hardExit, .pcSubHard, .ldHardExit, .irqReturn]
+def extInlineSoftPre : List ExtMicro := [.swapToSoft, .ldSoftStart, .tp (.softEntry true), .servePending]
+def extInlineSoftPost : List ExtMicro := [.tp (.softExit true), .ldSoftEnd, .swapToHard]
+def extTaskSoftPre : List ExtMicro := [.bhServeBegin, .ldSoftStart, .tp (.softEntry false), .servePending]
+def extTaskSoftPost : List ExtMicro := [.tp (.softExit false), .ldSoftEnd, .bhServeEnd]
+
+/-- A nested hardirq of depth `d` inside an already-active hardirq (`hardDepth ≥ 1`).
+When `nestedRaise = true`, the innermost nested handler raises a softirq (`pending := true`),
+which its own `__irq_exit_rcu()` defers to the outer depth-1 `__irq_exit_rcu()`. -/
+def deepNestedBody : Nat → Bool → List ExtMicro
+  | 0, raised => if raised then [.raise] else []
+  | d + 1, raised =>
+      extEnterRcu ++ deepNestedBody d raised ++ [.tp .hardExit, .pcSubHard, .ldHardExit]
+
+/-- Outer depth-1 hardirq containing `d` levels of nested hardirqs (`max depth = d + 1`).
+If `raised = true`, the inner nested handler raises a softirq that the outer exit serves inline. -/
+def deepHardirqPath (d : Nat) (raised : Bool) : List ExtMicro :=
+  extEnterRcu ++ deepNestedBody d raised ++
+    ([.acctExit] ++ (if raised then extInlineSoftPre ++ extInlineSoftPost else []) ++ extExitRcuTail)
+
+/-- Depth-2 nested E1a: inside a valid outer hardirq, a nested depth-2 handler runs
+`irq_enter_rcu()` paired with `__irq_exit_raw()` (skipping `account_hardirq_exit()` and
+`hardirq_context_exit`). -/
+def nestedE1aPath : List ExtMicro :=
+  extEnterRcu ++
+    (extEnterRcu ++ [.acctExitSkippedNested, .ldHardExit, .pcSubHard]) ++
+    [.acctExit] ++ extExitRcuTail
+
+private def hardActive (depth : Nat) (pending : Bool) : ExtState :=
+  ⟨depth, 0, false, depth, false, false, pending, false, true, false⟩
+
+private lemma runExtMicro_deepNestedBody (d : Nat) (raised : Bool) :
+    ∀ depth : Nat, depth ≥ 1 →
+      (runExtMicro (hardActive depth false) (deepNestedBody d raised)).1 =
+        hardActive depth raised ∧
+      (runExtMicro (hardActive depth false) (deepNestedBody d raised)).2.2 = [] ∧
+      ∀ r ∈ (runExtMicro (hardActive depth false) (deepNestedBody d raised)).2.1,
+        (r.ev = .hardEntry ∨ r.ev = .hardExit) ∧ r.depth > 1 ∧ r.hard = true := by
+  induction d with
+  | zero =>
+    intro depth _
+    cases raised <;> simp [deepNestedBody, runExtMicro, stepExtMicro, hardActive]
+  | succ d ih =>
+    intro depth hdep
+    have hpre : runExtMicro (hardActive depth false) extEnterRcu =
+        (hardActive (depth + 1) false, [⟨.hardEntry, depth + 1, true, false, depth + 1, false⟩], []) := by
+      simp [extEnterRcu, runExtMicro, stepExtMicro, extSample, hardActive]
+    have hpost : runExtMicro (hardActive (depth + 1) raised) [.tp .hardExit, .pcSubHard, .ldHardExit] =
+        (hardActive depth raised, [⟨.hardExit, depth + 1, true, false, depth + 1, false⟩], []) := by
+      simp [runExtMicro, stepExtMicro, extSample, hardActive]
+    obtain ⟨ih1, ih2, ih3⟩ := ih (depth + 1) (by omega)
+    simp only [deepNestedBody, runExtMicro_append, hpre, ih1, ih2, hpost, List.append_nil]
+    refine ⟨trivial, trivial, ?_⟩
+    intro r hr
+    simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hr
+    rcases hr with (rfl | hr') | rfl
+    · exact ⟨Or.inl rfl, by dsimp; omega, rfl⟩
+    · exact ih3 r hr'
+    · exact ⟨Or.inr rfl, by dsimp; omega, rfl⟩
+
+private lemma extIrqstate_suppressed_deep (m : Option IRQState.State) (rs : List ExtTpRecord)
+    (hdeep : ∀ r ∈ rs, (r.ev = .hardEntry ∨ r.ev = .hardExit) ∧ r.depth > 1 ∧ r.hard = true) :
+    (extIrqstate m (rs.map extStdView)).1.any id = false ∧
+    (extIrqstate m (rs.map extStdView)).2 = m := by
+  induction rs with
+  | nil => exact ⟨rfl, rfl⟩
+  | cons r rest ih =>
+    have hr := hdeep r (by simp)
+    have hrest := ih (fun x hx => hdeep x (by simp [hx]))
+    have h1 : extIrqstate m [extStdView r] = ([false], m) := by
+      rcases hr with ⟨hev, hdep, hhard⟩
+      rcases hev with he | he <;>
+        simp [extIrqstate, extCallsOf, extStdView, he, hhard, S.execute, S.exec, S.event,
+          IRQState.hardDispatch, hdep]
+    change (extIrqstate m ([extStdView r] ++ rest.map extStdView)).1.any id = false ∧
+      (extIrqstate m ([extStdView r] ++ rest.map extStdView)).2 = m
+    rw [extIrqstate_append, h1]
+    simpa using hrest
+
+/-- **Arbitrary-depth nested hardirqs (including nested softirq raises) are fault-free and
+never trigger `irqstate`**, whether monitoring starts unsynchronized or in `idle`. -/
+theorem irqstate_accepts_deep_nested_hardirq (d : Nat) (raised : Bool) (m : Option IRQState.State)
+    (hm : Quiet m) :
+    let res := runExtMicro ek0 (deepHardirqPath d raised)
+    res.1 = ek0 ∧ res.2.2 = [] ∧
+    (extIrqstate m (res.2.1.map extStdView)).1.any id = false ∧
+    Quiet (extIrqstate m (res.2.1.map extStdView)).2 := by
+  have hpre : runExtMicro ek0 extEnterRcu =
+      (hardActive 1 false, [⟨.hardEntry, 1, true, false, 1, false⟩], []) := by decide
+  obtain ⟨hmid1, hmid2, hmid3⟩ := runExtMicro_deepNestedBody d raised 1 (by omega)
+  cases raised with
+  | false =>
+    have hpost : runExtMicro (hardActive 1 false) ([.acctExit] ++ extExitRcuTail) =
+        (ek0, [⟨.hardExit, 1, true, false, 1, false⟩], []) := by decide
+    simp only [deepHardirqPath, Bool.false_eq_true, ↓reduceIte, List.append_nil,
+      runExtMicro_append, hpre, hmid1, hmid2, hpost]
+    refine ⟨trivial, trivial, ?_⟩
+    set midRecs := (runExtMicro (hardActive 1 false) (deepNestedBody d false)).2.1
+    have hstep1 : extIrqstate m [extStdView ⟨.hardEntry, 1, true, false, 1, false⟩] =
+        ([false], some .hardirq) := by rcases hm with rfl | rfl <;> decide
+    have hstep2 := extIrqstate_suppressed_deep (some .hardirq) midRecs hmid3
+    have hstep3 : extIrqstate (some .hardirq) [extStdView ⟨.hardExit, 1, true, false, 1, false⟩] =
+        ([false], some .idle) := by decide
+    simp only [List.map_append, List.map_cons, List.map_nil, extIrqstate_append, hstep1, hstep2.2, hstep3]
+    simp [hstep2.1, Quiet]
+  | true =>
+    have hpost : runExtMicro (hardActive 1 true)
+        ([.acctExit] ++ (extInlineSoftPre ++ extInlineSoftPost) ++ extExitRcuTail) =
+        (ek0,
+          [⟨.softEntry true, 0, false, true, 0, true⟩,
+           ⟨.softExit true, 0, false, true, 0, true⟩,
+           ⟨.hardExit, 1, true, false, 1, false⟩], []) := by decide
+    simp only [deepHardirqPath, ↓reduceIte, runExtMicro_append, hpre, hmid1, hmid2, hpost,
+      List.append_nil]
+    refine ⟨trivial, trivial, ?_⟩
+    set midRecs := (runExtMicro (hardActive 1 false) (deepNestedBody d true)).2.1
+    have hstep1 : extIrqstate m [extStdView ⟨.hardEntry, 1, true, false, 1, false⟩] =
+        ([false], some .hardirq) := by rcases hm with rfl | rfl <;> decide
+    have hstep2 := extIrqstate_suppressed_deep (some .hardirq) midRecs hmid3
+    have hstep3 : extIrqstate (some .hardirq)
+        [extStdView ⟨.softEntry true, 0, false, true, 0, true⟩,
+         extStdView ⟨.softExit true, 0, false, true, 0, true⟩,
+         extStdView ⟨.hardExit, 1, true, false, 1, false⟩] =
+        ([false, false, false], some .idle) := by decide
+    simp only [List.map_append, List.map_cons, List.map_nil, extIrqstate_append, hstep1, hstep2.2, hstep3]
+    simp [hstep2.1, Quiet]
+
+/-- **Observability limit at hardirq depth `> 1`:** a nested depth-2 half-raw hardirq (nested E1a)
+raises `nestedHardirqAcctSkipped`, yet v2 `irqstate` suppresses the depth-2 `hardEntry` and
+stays completely silent (returning to `idle` with zero reactions). -/
+theorem nested_e1a_invisible_to_irqstate (m : Option IRQState.State) (hm : Quiet m) :
+    let res := runExtMicro ek0 nestedE1aPath
+    ExtFault.nestedHardirqAcctSkipped ∈ res.2.2 ∧
+    (extIrqstate m (res.2.1.map extStdView)).1.any id = false ∧
+    (extIrqstate m (res.2.1.map extStdView)).2 = some .idle := by
+  rcases hm with rfl | rfl <;> decide
+
+/-! #### 8.2 NMIs (`nmi_enter` / `nmi_exit`) -/
+
+def nmiPath (illegalRaise : Bool) : List ExtMicro :=
+  [.nmiEnter] ++ (if illegalRaise then [.nmiRaiseIllegal] else []) ++ [.nmiExit]
+
+/-- **NMIs emit zero `irqstate` tracepoint records.** A valid NMI is fault-free and preserves
+`ek0`, whereas an NMI that illegally raises a softirq triggers `nmiSoftirqRaised` with the
+exact same (empty) tracepoint record stream, so no monitor over any record view can detect it. -/
+theorem nmi_fault_invisible_to_every_record_view {O : Type} (f : ExtTpRecord → O) :
+    let good := runExtMicro ek0 (nmiPath false)
+    let bad := runExtMicro ek0 (nmiPath true)
+    good.1 = ek0 ∧ good.2.2 = [] ∧
+    ExtFault.nmiSoftirqRaised ∈ bad.2.2 ∧
+    good.2.1 = [] ∧ bad.2.1 = [] ∧
+    ¬ ∃ M : List O → Bool,
+      ∀ b : Bool, M ((runExtMicro ek0 (nmiPath b)).2.1.map f) = true ↔
+        ExtFault.nmiSoftirqRaised ∈ (runExtMicro ek0 (nmiPath b)).2.2 := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide, ?_⟩
+  have hrec : (runExtMicro ek0 (nmiPath false)).2.1 = (runExtMicro ek0 (nmiPath true)).2.1 := by
+    decide
+  exact no_exact_monitor_of_collision
+    (fun b => (runExtMicro ek0 (nmiPath b)).2.1.map f)
+    (fun b => ExtFault.nmiSoftirqRaised ∈ (runExtMicro ek0 (nmiPath b)).2.2)
+    (good := false) (bad := true) (congrArg (List.map f) hrec) (by decide) (by decide)
+
+/-! #### 8.3 `ksoftirqd` wakeups (`wakeup_softirqd()`) -/
+
+/-- A hardirq raises a softirq and defers it via `wakeup_softirqd()`, then `ksoftirqd` runs
+`handle_softirqs()` in task context (with `n` nested hardirqs). -/
+def ksoftirqdNested : List ExtMicro := extEnterRcu ++ [.acctExit] ++ extExitRcuTail
+
+def ksoftirqdHandoffPath (n : Nat) : List ExtMicro :=
+  (extEnterRcu ++ [.raise, .wakeupKsoftirqd, .acctExit] ++ extExitRcuTail) ++
+    extTaskSoftPre ++ (List.replicate n ksoftirqdNested).flatten ++ extTaskSoftPost
+
+private def extSoftBody : ExtState := ⟨0, 0, true, 0, false, true, false, false, false, false⟩
+
+private def extNestedRecs : List ExtTpRecord :=
+  [⟨.hardEntry, 1, true, true, 1, true⟩, ⟨.hardExit, 1, true, true, 1, true⟩]
+
+private lemma runExtMicro_ksoftirqdNested (n : Nat) :
+    runExtMicro extSoftBody ((List.replicate n ksoftirqdNested).flatten) =
+      (extSoftBody, (List.replicate n extNestedRecs).flatten, []) := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    have h1 : runExtMicro extSoftBody ksoftirqdNested = (extSoftBody, extNestedRecs, []) := by decide
+    simp only [List.replicate_succ, List.flatten_cons, runExtMicro_append, h1, ih, List.append_nil]
+
+private lemma extIrqstate_extNested (n : Nat) :
+    (extIrqstate (some .softirq) ((List.replicate n extNestedRecs).flatten.map extStdView)).1.any id = false ∧
+    (extIrqstate (some .softirq) ((List.replicate n extNestedRecs).flatten.map extStdView)).2 = some .softirq := by
+  induction n with
+  | zero => exact ⟨rfl, rfl⟩
+  | succ n ih =>
+    have h1 : extIrqstate (some .softirq) (extNestedRecs.map extStdView) = ([false, false], some .softirq) := by
+      decide
+    simp only [List.replicate_succ, List.flatten_cons, List.map_append, extIrqstate_append, h1,
+      ih.2, List.any_append, ih.1]
+    decide
+
+/-- **`ksoftirqd` handoff is fault-free, restores `ek0`, and is accepted by `irqstate`**,
+and its tracepoint record sequence `[hardEntry, hardExit, softEntry false, ..., softExit false]`
+matches `e4OldOrder (some n)` record-for-record on all non-`ldSoft` fields. -/
+theorem irq_then_ksoftirqd_valid (n : Nat) (m : Option IRQState.State) (hm : Quiet m) :
+    let res := runExtMicro ek0 (ksoftirqdHandoffPath n)
+    res.1 = ek0 ∧ res.2.2 = [] ∧
+    res.2.1 =
+      [⟨.hardEntry, 1, true, false, 1, false⟩,
+       ⟨.hardExit, 1, true, false, 1, false⟩,
+       ⟨.softEntry false, 0, false, true, 0, true⟩] ++
+      (List.replicate n extNestedRecs).flatten ++
+      [⟨.softExit false, 0, false, true, 0, true⟩] ∧
+    (extIrqstate m (res.2.1.map extStdView)).1.any id = false ∧
+    (extIrqstate m (res.2.1.map extStdView)).2 = some .idle := by
+  have hpre : runExtMicro ek0
+      ((extEnterRcu ++ [.raise, .wakeupKsoftirqd, .acctExit] ++ extExitRcuTail) ++ extTaskSoftPre) =
+      (extSoftBody,
+        [⟨.hardEntry, 1, true, false, 1, false⟩,
+         ⟨.hardExit, 1, true, false, 1, false⟩,
+         ⟨.softEntry false, 0, false, true, 0, true⟩], []) := by decide
+  have hpost : runExtMicro extSoftBody extTaskSoftPost =
+      (ek0, [⟨.softExit false, 0, false, true, 0, true⟩], []) := by decide
+  simp only [ksoftirqdHandoffPath, runExtMicro_append, hpre, runExtMicro_ksoftirqdNested, hpost,
+    List.append_nil]
+  refine ⟨trivial, trivial, trivial, ?_⟩
+  have h1 : extIrqstate m
+      ([⟨.hardEntry, 1, true, false, 1, false⟩,
+        ⟨.hardExit, 1, true, false, 1, false⟩,
+        ⟨.softEntry false, 0, false, true, 0, true⟩].map extStdView) =
+      ([false, false, false], some .softirq) := by rcases hm with rfl | rfl <;> decide
+  have h2 := extIrqstate_extNested n
+  have h3 : extIrqstate (some .softirq)
+      ([⟨.softExit false, 0, false, true, 0, true⟩].map extStdView) =
+      ([false], some .idle) := by decide
+  simp only [List.map_append, extIrqstate_append, h1, h2.2, h3, List.any_append, h2.1]
+  decide
+
+/-! #### 8.4 PREEMPT_RT `sched_switch` and E3 (fault detection & one-shot lockdep vs cross-check) -/
+
+/-- Valid PREEMPT_RT softirq preempted by a non-serving task (which may take a hardirq) and
+then resumed (`true → false`, hardirq, `false → true`). -/
+def rtPreemptedSoftirqPath : List ExtMicro :=
+  [.raise] ++ extTaskSoftPre ++
+    [.rtContextSwitch false] ++
+    (extEnterRcu ++ [.acctExit] ++ extExitRcuTail) ++
+    [.rtContextSwitch true] ++
+    extTaskSoftPost
+
+/-- Valid PREEMPT_RT direct switch between two tasks that are both serving softirqs
+(`true → true`, emitting `softSuspend` then `softResume`). -/
+def rtBothServingSwitchPath : List ExtMicro :=
+  [.raise] ++ extTaskSoftPre ++ [.rtContextSwitch true] ++ extTaskSoftPost
+
+/-- E3a: PREEMPT_RT `sched_switch` invoked while `hardDepth > 0`. -/
+def e3SwitchInHardirqPath : List ExtMicro :=
+  [.raise] ++ extTaskSoftPre ++ extEnterRcu ++ [.rtContextSwitch false, .acctExit] ++
+    extExitRcuTail ++ extTaskSoftPost
+
+/-- E3b: PREEMPT_RT lockdep softirq-context corruption (`ldSoft` cleared while `serving = true`)
+before a context switch. -/
+def e3LockdepMismatchPath : List ExtMicro :=
+  [.raise] ++ extTaskSoftPre ++ [.ldSoftCorrupt, .checkRtSoftirqLockdep, .rtContextSwitch true] ++
+    extTaskSoftPost
+
+/-- **Valid PREEMPT_RT `sched_switch` paths are fault-free, leave the CPU quiescent, and cause
+zero `irqstate` reactions**, whether switching to a non-serving or another serving task.
+In `rtBothServingSwitchPath`, task A's saved flag remains `true` while task B finishes on the CPU. -/
+theorem rt_valid_switch_accepted (m : Option IRQState.State) (hm : Quiet m) :
+    let r1 := runExtMicro ek0 rtPreemptedSoftirqPath
+    let r2 := runExtMicro ek0 rtBothServingSwitchPath
+    r1.1 = ek0 ∧ r1.2.2 = [] ∧
+    (extIrqstate m (r1.2.1.map extStdView)).1.any id = false ∧
+    (extIrqstate m (r1.2.1.map extStdView)).2 = some .idle ∧
+    r2.1 = { ek0 with savedTaskServing := true } ∧ r2.2.2 = [] ∧
+    (extIrqstate m (r2.2.1.map extStdView)).1.any id = false ∧
+    (extIrqstate m (r2.2.1.map extStdView)).2 = some .idle := by
+  rcases hm with rfl | rfl <;> decide
+
+/-- **E3a (`sched_switch` in hardirq) is detected immediately by `irqstate`** (the `!v.hard`
+guard on `softSuspend` rejects). -/
+theorem e3_switch_in_hardirq_detected (m : Option IRQState.State) (hm : Quiet m) :
+    let res := runExtMicro ek0 e3SwitchInHardirqPath
+    ExtFault.rtSwitchInHardirq ∈ res.2.2 ∧
+    (extIrqstate m (res.2.1.map extStdView)).1.any id = true := by
+  rcases hm with rfl | rfl <;> decide
+
+/-- **E3b (lockdep softirq-context mismatch on RT) is invisible to every monitor over the
+`irqstate` standard view:** its `extStdView` stream equals that of the valid `rtBothServingSwitchPath`. -/
+theorem e3_lockdep_invisible_to_irqstate :
+    let good := runExtMicro ek0 rtBothServingSwitchPath
+    let bad := runExtMicro ek0 e3LockdepMismatchPath
+    good.2.1.map extStdView = bad.2.1.map extStdView ∧
+    good.2.2 = [] ∧
+    ExtFault.rtLockdepSoftirqMismatch ∈ bad.2.2 ∧
+    ¬ ∃ M : List ExtStdObs → Bool,
+      ∀ b : Bool, M ((runExtMicro ek0 (if b then e3LockdepMismatchPath else rtBothServingSwitchPath)).2.1.map extStdView) = true ↔
+        ExtFault.rtLockdepSoftirqMismatch ∈
+          (runExtMicro ek0 (if b then e3LockdepMismatchPath else rtBothServingSwitchPath)).2.2 := by
+  refine ⟨by decide, by decide, by decide, ?_⟩
+  exact no_exact_monitor_of_collision
+    (fun b => (runExtMicro ek0 (if b then e3LockdepMismatchPath else rtBothServingSwitchPath)).2.1.map extStdView)
+    (fun b => ExtFault.rtLockdepSoftirqMismatch ∈
+      (runExtMicro ek0 (if b then e3LockdepMismatchPath else rtBothServingSwitchPath)).2.2)
+    (good := false) (bad := true) (by decide) (by decide) (by decide)
+
+/-- Softirq lockdep mismatch predicate on an extended record. -/
+def rtSoftMismatch (r : ExtTpRecord) : Bool :=
+  match r.ev with
+  | .rtSwitch true _ => r.serving != r.ldSoft
+  | _ => false
+
+/-- Continuous boundary cross-check: counts every mismatch record in a trace. -/
+def continuousCrossCheck (rs : List ExtTpRecord) : Nat :=
+  (rs.filter rtSoftMismatch).length
+
+/-- One-shot lockdep (`debug_locks = 0` after the first warning): reports at most 1 mismatch. -/
+def oneShotLockdep (rs : List ExtTpRecord) : Nat :=
+  if rs.any rtSoftMismatch then 1 else 0
+
+/-- **Continuous cross-check vs one-shot lockdep (E3 lab finding):** on `k` repeated E3b
+episodes, `oneShotLockdep` reports at most `1` (turning itself off after the first warning),
+whereas `continuousCrossCheck` counts every mismatch (`= k`), and `irqstate` reports `0`. -/
+theorem crossCheck_counts_every_e3_vs_oneShot_lockdep (k : Nat) :
+    let recs := (List.replicate k (runExtMicro ek0 e3LockdepMismatchPath).2.1).flatten
+    continuousCrossCheck recs = k ∧
+    oneShotLockdep recs = (if k = 0 then 0 else 1) ∧
+    (extIrqstate (some .idle) (recs.map extStdView)).1.any id = false := by
+  have hone_cnt : continuousCrossCheck (runExtMicro ek0 e3LockdepMismatchPath).2.1 = 1 := by decide
+  have hone_any : (runExtMicro ek0 e3LockdepMismatchPath).2.1.any rtSoftMismatch = true := by decide
+  have hone_mon : extIrqstate (some .idle)
+      ((runExtMicro ek0 e3LockdepMismatchPath).2.1.map extStdView) =
+      ([false, false, false, false], some .idle) := by decide
+  have hcnt : ∀ n : Nat,
+      continuousCrossCheck ((List.replicate n (runExtMicro ek0 e3LockdepMismatchPath).2.1).flatten) = n := by
+    intro n
+    induction n with
+    | zero => rfl
+    | succ n ih =>
+      simp only [List.replicate_succ, List.flatten_cons, continuousCrossCheck, List.filter_append,
+        List.length_append] at ih ⊢
+      have h1 : ((runExtMicro ek0 e3LockdepMismatchPath).2.1.filter rtSoftMismatch).length = 1 := hone_cnt
+      omega
+  have hany : ∀ n : Nat,
+      ((List.replicate n (runExtMicro ek0 e3LockdepMismatchPath).2.1).flatten).any rtSoftMismatch = (n != 0) := by
+    intro n
+    cases n with
+    | zero => rfl
+    | succ n =>
+      simp only [List.replicate_succ, List.flatten_cons, List.any_append, hone_any]
+      rfl
+  have hmon : ∀ n : Nat,
+      (extIrqstate (some .idle)
+        (((List.replicate n (runExtMicro ek0 e3LockdepMismatchPath).2.1).flatten).map extStdView)).1.any id = false ∧
+      (extIrqstate (some .idle)
+        (((List.replicate n (runExtMicro ek0 e3LockdepMismatchPath).2.1).flatten).map extStdView)).2 = some .idle := by
+    intro n
+    induction n with
+    | zero => exact ⟨rfl, rfl⟩
+    | succ n ih =>
+      simp only [List.replicate_succ, List.flatten_cons, List.map_append, extIrqstate_append,
+        hone_mon, ih.2, List.any_append, ih.1]
+      decide
+  refine ⟨hcnt k, ?_, (hmon k).1⟩
+  simp only [oneShotLockdep, hany k]
+  cases k <;> rfl
+
+end Extended
+
 end LinuxRV.IRQStateObservability
