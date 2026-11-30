@@ -122,6 +122,145 @@ disabled via `p->pi_lock`, accepted by `event_opid`) and the self-wakeup of
 `pid=411` at `2.173235` (`.Bs2.`, IRQs enabled in `try_to_wake_up()`'s
 lockless `p == current` path, rejected by `error_env_opid`).
 
+## Prior upstream status
+
+Non-RT softirq wakeups were a documented limitation before `2b406fdb33387`
+("rv: Convert the opid monitor to a hybrid automaton", 2026-03-30). The old
+documentation said that on non-`PREEMPT_RT` kernels interrupts might invoke a
+softirq that sets `need_resched` and wakes a task, a case "currently not
+supported by the monitor". Kconfig used `default y if PREEMPT_RT` and its help
+text said the monitor "is unstable on !PREEMPT_RT". The conversion removed
+both warnings and changed the default to `default y`. This builds `opid` by
+default when the sched monitors are enabled. It must still be turned on at run
+time. The commit is in v7.1 but not v7.0.
+
+The area was therefore already known. This bundle adds the exact path
+(`p == current`) and a live reproducer. `2b406fdb33387` is the likely `Fixes:`
+target from source history; no older kernel was built to confirm it.
+
+No fix was found in the local `torvalds/master` (2026-11-24) or
+`trace/rv-for-next` (2026-10-01, stale), or in one web search. The
+linux-trace-kernel archive was not searched. Refresh both before posting.
+
+## Candidate patch
+
+[candidate-self-wakeup.diff](candidate-self-wakeup.diff) implements option 1
+from the design note below. It adds a `sched_waking_current` event, used when
+`p == current`, whose guard is only `preempt_off == 1`. The `sched_waking` and
+`sched_need_resched` guards are unchanged. The probe runs synchronously in the
+waker, so `p == current` selects exactly the lockless path in
+`try_to_wake_up()`. The patch also updates the model, header, documentation
+and KUnit test.
+
+**Trade-off:** `opid` no longer checks the IRQ state of any self-wakeup,
+including on `PREEMPT_RT`. Preemption must still be disabled, but `opid` can
+only check that with `CONFIG_PREEMPTION`: otherwise `preempt_off` is always
+true.
+
+### Static checks
+
+- `rvgen` reproduces the original header and guards exactly (control), and the
+  candidate header and guards exactly.
+- `checkpatch.pl --strict --no-signoff`: 0 errors, 0 warnings, 0 checks. This
+  is a bare diff without a commit message.
+- The diff applies to `v7.4-rc3`, and together with the posted ARM32
+  normalization patch in either order. The combination was built and tested
+  on x86_64 only (see the saved-diff results below).
+
+### Live results (2026-11-30)
+
+Both kernels used the same `v7.4-rc3` source, apart from the patch, and the
+same resolved config. The candidate was built from an APFS copy without `.git`
+metadata. The unpatched kernel was the existing `bzImage` (SHA-256
+`34aeb4b3…`). Runs were sequential with the same QEMU options as above.
+
+| Configuration | Unpatched: runs with a reaction | Candidate: runs with a reaction |
+|---|---|---|
+| `-smp 1`, default | 3 / 3 | 0 / 3 |
+| `-smp 4`, default | 3 / 3 | 0 / 3 |
+| `-smp 1`, `threadirqs` | 0 / 1 | 0 / 1 |
+
+Unpatched runs stop at the first error. These candidate runs last the full
+10 s window. Their retained trace tails contain no `sched_waking_current`
+event, so their zero reaction count alone does not show that the race occurred.
+
+To show that it did, build `init.c` with `-DOPID_STOP_ON_ACCEPT`. This stops
+tracing when the candidate accepts `sched_waking_current` with IRQs enabled
+(`!(common_flags & 1)`). It needs the candidate kernel.
+
+- **`-smp 1`:** the accepted event is in the log in 3 / 3 runs.
+- **`-smp 4`:** it is in the log in 2 / 3 runs. Run 1 stopped without a
+  reaction, but its serial log was truncated before the event line, so it is
+  not counted. In run 3, a console message split the event line.
+
+No reaction occurred in any of these six runs. The captured candidate logs
+contain no kernel WARNING, BUG, Oops or panic. Excerpt from `-smp 1`, run 1:
+
+```text
+opid-victim-351 [000] dBs3.   4.860726: sched_waking: comm=opid-victim pid=408 prio=120 target_cpu=000
+opid-victim-351 [000] dBs31   4.860728: event_opid: any x sched_waking -> any (final)
+opid-victim-351 [000] dBs4.   4.860731: sched_wakeup: comm=opid-victim pid=408 prio=120 target_cpu=000
+opid-victim-351 [000] .Bs1.   4.860732: timer_expire_exit: timer=(____ptrval____)
+opid-victim-351 [000] .Bs1.   4.860737: timer_expire_entry: timer=(____ptrval____) function=process_timeout now=4294671234 baseclk=4294671233
+opid-victim-351 [000] .Bs2.   4.860768: sched_waking: comm=opid-victim pid=351 prio=120 target_cpu=000
+opid-victim-351 [000] .Bs21   4.860778: event_opid: any x sched_waking_current -> any (final)
+```
+
+### KUnit results
+
+**These results are for the first version of the test, not the saved diff.** Its
+case for waking `current` with preemption enabled expected a reaction without
+checking `CONFIG_PREEMPTION`. By source, it would fail with `PREEMPT_COUNT`
+but without `PREEMPTION`. The saved diff limits that case to
+`CONFIG_PREEMPTION` and covers 7 of the 8 wakeup combinations. The other one,
+waking another task with both disabled, needs the ARM32 fix on ARM32.
+
+The results for the saved version are in the next section. Only
+`opid_kunit.c` changed, so the live results still apply. The tested version is
+saved as `opid-self-wakeup.diff` with the logs.
+
+The KUnit config adds `CONFIG_KUNIT=y` and `CONFIG_RV_MONITORS_KUNIT_TEST=y`,
+plus their defaults. Both kernels use the same KUnit config and the new tests,
+and boot with `-smp 1` and `kunit_shutdown=poweroff`.
+
+| Monitor code | `rv_test_opid` | Suite |
+|---|---|---|
+| Candidate | pass | 2 pass, 0 fail, 6 skip |
+| Original `opid.c` and `opid.h` | **fail** | 1 pass, 1 fail, 6 skip |
+
+The skipped tests are for monitors not enabled in this config. With the
+original monitor, the only failed expectation is `opid_kunit.c:37`: waking
+`current` with only preemption disabled must not react. Both monitors react,
+as expected, when another task is woken with IRQs enabled and when `current`
+is woken with preemption enabled.
+
+### Results for the saved diff (2026-11-30)
+
+These x86_64 kernels use mainline `4dce97c6c26` (7.4-rc4) and GCC 14.2. They
+were cross-built on a Raspberry Pi 500+ and run there in 512 MB QEMU guests.
+
+| Kernel | Result |
+|---|---|
+| New test, original `opid.c` and `opid.h` | **fails** only at `opid_kunit.c:52`: waking `current` with only preemption disabled must not react |
+| New test with the fix | passes |
+| New test with the fix and the posted ARM32 fix | passes (on x86_64) |
+| New test with the fix on `PREEMPT_RT` | passes |
+| Reproducer with the fix on `PREEMPT_RT`, `-smp 1` and `-smp 4` | no reactions, one run each |
+
+The `PREEMPT_RT` runs are smoke tests. There was no unpatched RT run, and they
+do not show that this race can happen on RT. Logs, configs, inputs and hashes
+are in `linux-work/logs/rv-fixes-pi-20261130/`, outside this repository.
+
+### Not tested
+
+- Other architectures, including the ARM32 fix on ARM32, and real hardware.
+  The non-RT live before/after runs used only Clang 22.1.8.
+- The other inline-softirq wakeup paths listed in `RESULTS.md`. They reach the
+  same branch in the source but were not triggered.
+
+Full logs, configs, scripts and hashes are kept outside this repository in
+`linux-work/logs/opid-self-wakeup-20261130/`.
+
 ## Design note for upstream discussion
 
 `try_to_wake_up()`'s `if (p == current)` fast path (`core.c:4337–4363`) is
@@ -133,7 +272,7 @@ enabled. On non-RT kernels, inline softirqs borrow `current` with IRQs enabled,
 violating `opid`'s `irq_off == 1` guard for `sched_waking`. Potential upstream
 resolutions to weigh with the RV / scheduler maintainers:
 
-1. **Relax `opid`'s `sched_waking` guard for self-wakeup (`p == current`)** (e.g.,
+1. **(Candidate above)** **Relax `opid`'s `sched_waking` guard for self-wakeup (`p == current`)** (e.g.,
    skip or exempt `irq_off` when `p == current` in `handle_sched_waking()`),
    matching `try_to_wake_up()`'s actual lockless contract while keeping the
    `irq_off == 1` check for all non-self wakeups and all `sched_need_resched`

@@ -45,6 +45,17 @@ false positive even after the ARM32 `!!irqs_disabled()` normalization fix.
 `error_env_opid` (`irq_off=0,preempt_off=1`) on default non-RT inline softirqs
 (3/3 `-smp 1` runs, 1/3 `-smp 4` runs within 10 s), while the matched
 `threadirqs` control on the exact same kernel binary reports 0 errors (0/3).
+A candidate patch that exempts only self-wakeups from the IRQ check was tested
+on 2026-11-30. Default runs reacted 6/6 times unpatched and 0/6 times patched.
+Separate patched runs logged an accepted IRQs-on self-wakeup in 5/6 cases; the
+sixth log was truncated. The first version of the new KUnit test passes with
+the patch and fails with the original monitor. It was then corrected for
+kernels without `CONFIG_PREEMPTION`. In x86_64 GCC 14.2 builds, the corrected
+test fails only its new self-wakeup check with the original monitor. With the
+patch, it passes on non-RT, on `PREEMPT_RT`, and with the ARM32 fix added.
+Non-RT softirq wakeups were a documented limitation until `2b406fdb33387`
+removed that text and made `opid` built by default on non-RT. It must still be
+turned on at run time.
 [Live x86_64 evidence bundle](opid-x86-kernel/REPORT.md)
 
 ## Findings

@@ -238,6 +238,12 @@ void _start(void)
 	write_file("/sys/kernel/tracing/events/irq/softirq_exit/enable", "1\n", 1);
 	write_file("/sys/kernel/tracing/events/rv/error_opid/trigger", "traceoff\n", 0);
 	write_file("/sys/kernel/tracing/events/rv/error_env_opid/trigger", "traceoff\n", 1);
+#ifdef OPID_STOP_ON_ACCEPT
+	/* Candidate kernel only: stop at the first accepted self-wakeup with IRQs
+	 * enabled. Bit 0 of common_flags is TRACE_FLAG_IRQS_OFF. */
+	write_file("/sys/kernel/tracing/events/rv/event_opid/trigger",
+		   "traceoff if event == \"sched_waking_current\" && !(common_flags & 1)\n", 1);
+#endif
 
 	write_file("/sys/kernel/tracing/rv/monitors/sched/opid/reactors", "printk\n", 1);
 	write_file("/sys/kernel/tracing/rv/enabled_monitors", "sched:opid\n", 1);
