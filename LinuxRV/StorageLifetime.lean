@@ -239,4 +239,93 @@ theorem fix_no_uaf (s : KState) (tr : List Ev) (k : Key) :
   have hmem : st ∈ (execFix tr s).table := List.mem_of_find?_eq_some hfind
   exact hnot (hinv st hmem hlink t htgt)
 
+/-! ### Part 2: the `PF_EXITING` creation guard
+
+`da_target_exiting()` (nomiss: `PF_EXITING`) is consulted when a storage is
+published. A task that has set `PF_EXITING` is inside `do_exit()`: its storage
+must not be (re-)published, or a create racing with the exit probe can leave a
+storage behind after the destroy. This part models the create/destroy/exiting
+interleaving and proves the guard refuses the publication while the unguarded
+path resurrects the storage. -/
+
+/-- State for the creation-guard model: the table, live tasks, tasks with
+`PF_EXITING` set, and the enabled flag. -/
+structure KState2 where
+  table : List Storage
+  live : List Addr
+  exiting : List Addr
+  enabled : Bool
+
+inductive Ev2 where
+  | create (t : Addr)
+  | setExiting (t : Addr)
+  | destroy (t : Addr)
+  | free (t : Addr)
+  | timer (k : Key)
+  deriving DecidableEq, Repr
+
+/-- Without the guard: `create` publishes a storage for any live task,
+including one that is already exiting. -/
+def stepNoGuard : KState2 → Ev2 → KState2
+  | s, .create t =>
+      if s.enabled && t ∈ s.live then { s with table := ⟨t, some t, true, true⟩ :: s.table } else s
+  | s, .setExiting t => { s with exiting := t :: s.exiting }
+  | s, .destroy t => { s with table := s.table.filter (fun st => st.key != t) }
+  | s, .free t => { s with live := s.live.filter (fun a => a != t), exiting := s.exiting.filter (fun a => a != t) }
+  | s, .timer _ => s
+
+/-- With the guard: `create` refuses a task that is already exiting. -/
+def stepGuard : KState2 → Ev2 → KState2
+  | s, .create t =>
+      if s.enabled && t ∈ s.live && t ∉ s.exiting then
+        { s with table := ⟨t, some t, true, true⟩ :: s.table }
+      else s
+  | s, .setExiting t => { s with exiting := t :: s.exiting }
+  | s, .destroy t => { s with table := s.table.filter (fun st => st.key != t) }
+  | s, .free t => { s with live := s.live.filter (fun a => a != t), exiting := s.exiting.filter (fun a => a != t) }
+  | s, .timer _ => s
+
+def execNoGuard : List Ev2 → KState2 → KState2
+  | [], s => s
+  | e :: es, s => execNoGuard es (stepNoGuard s e)
+
+def execGuard : List Ev2 → KState2 → KState2
+  | [], s => s
+  | e :: es, s => execGuard es (stepGuard s e)
+
+/-- The guard refuses to publish a storage for an exiting task: the table is
+unchanged. -/
+theorem guard_create_refuses_exiting (s : KState2) (t : Addr) :
+    t ∈ s.exiting → (stepGuard s (.create t)).table = s.table := by
+  intro ht
+  have hnot : ¬ ((s.enabled = true ∧ t ∈ s.live) ∧ ¬ t ∈ s.exiting) := by
+    intro h
+    rcases h with ⟨hAB, hne⟩
+    exact hne ht
+  simp [stepGuard, hnot]
+
+/-- Without the guard the same create publishes a storage for the exiting task. -/
+theorem noGuard_create_publishes_exiting (s : KState2) (t : Addr) :
+    t ∈ s.exiting → t ∈ s.live → s.enabled = true →
+    (stepNoGuard s (.create t)).table ≠ s.table := by
+  intro ht hl he
+  have htrue : (s.enabled = true ∧ t ∈ s.live) := by simp [he, hl]
+  simp [stepNoGuard, htrue]
+
+/-- A task storage is created, the task sets `PF_EXITING`, the exit probe
+destroys the storage, and a racing create runs. Without the guard the storage
+is resurrected; with the guard it stays destroyed. -/
+def raceTrace : List Ev2 :=
+  [.create 101, .setExiting 101, .destroy 101, .create 101]
+
+def raceStart : KState2 := ⟨[], [101], [], true⟩
+
+theorem noGuard_resurrects :
+    (execNoGuard raceTrace raceStart).table ≠ [] := by
+  native_decide
+
+theorem guard_no_resurrection :
+    (execGuard raceTrace raceStart).table = [] := by
+  native_decide
+
 end LinuxRV.StorageLifetime
