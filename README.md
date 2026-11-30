@@ -14,6 +14,8 @@ The PREEMPT_RT application models all six switch labels in Figures 21–22. A sw
 
 Build with `lake build` from the repository root. The project pins Lean 4.33.1 and the Prove2Me Mathlib revision. The standalone build includes the published Ramadge–Wonham generator with a narrower Mathlib import. [Generator source and attribution](Definitions/Def_RamadgeWonham_Shared_Generator.lean)
 
+The per-object monitor storage lifetime is formalized in [LinuxRV/StorageLifetime.lean](LinuxRV/StorageLifetime.lean): an executable microstep model of the nomiss storage hash table (create, create-server, `TASK_DEAD` switch, `sched_process_exit` probe, timer) proves that a SIGKILLed task freed at its last context switch leaves an armed storage on a dangling target (`noFix_uaf_possible`, the KASAN slab-use-after-free in `ha_monitor_timer_callback`), and that destroying the storage from the scheduler switch while the task is still valid preserves the invariant that every linked storage's target is live (`fix_sound`, `fix_no_uaf`). This is the Lean counterpart of the kernel fix `rv/nomiss: Destroy the storage of tasks freed at switch`.
+
 ## First mission (completed)
 
 Our first Linux mission formalized de Oliveira, Cucinotta, and de Oliveira’s *Efficient Formal Verification for the Linux Kernel* (SEFM 2019). Figure 4 draws a two-state wake-up monitor. Figure 5 encodes its transitions as a state-by-event matrix, with `-1` for an undefined transition. Figure 6 looks up the next state. [Paper and companion material](https://retis.santannapisa.it/~tommaso/papers/sefm19.php) · [Prove2Me mission](https://prove2.me/missions/908dbe23-7350-4377-a109-f015f42e4776)
